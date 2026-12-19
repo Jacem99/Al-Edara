@@ -1,0 +1,6 @@
+{
+  "name": "Al-Edara (الإدارة)",
+  "description": "نظام إدارة المعلمين الشامل بدون إنترنت - Offline Teacher Management System for centers, groups, students, attendance, payments, exams, and parent communication.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

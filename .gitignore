@@ -1,0 +1,22 @@
+node_modules/
+build/
+dist/
+dev-dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+data/
+.backups/
+.aistudio/
+*.apk
+*.aab
+public/assets/aistudio/
+
+# Generated Capacitor Android files
+android/capacitor-cordova-android-plugins/
+android/app/src/main/assets/public/
+android/app/src/main/assets/capacitor.config.json
+android/app/src/main/assets/capacitor.plugins.json
+android/app/src/main/res/xml/config.xml

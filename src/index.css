@@ -1,0 +1,213 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --default-transition-duration: 15ms;
+  --default-transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
+}
+
+@layer base {
+  * {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    font-family: 'Cairo', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  }
+
+  button,
+  [role="button"],
+  a {
+    transition-property: color, background-color, border-color, opacity, box-shadow, transform;
+    transition-duration: 15ms;
+    transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
+  }
+}
+
+/* App-wide near-instant GPU-composited animations */
+@keyframes alEdaraFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes alEdaraZoomIn {
+  from {
+    opacity: 0;
+    transform: scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes alEdaraSlideBottom {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes alEdaraSlideTop {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes alEdaraScanBeam {
+  0%,
+  100% {
+    transform: translateY(-76px);
+    opacity: 0.7;
+  }
+  50% {
+    transform: translateY(76px);
+    opacity: 1;
+  }
+}
+
+.animate-in {
+  animation-duration: 20ms;
+  animation-timing-function: ease-out;
+  animation-fill-mode: both;
+}
+
+.fade-in {
+  animation-name: alEdaraFadeIn;
+}
+
+.zoom-in-95 {
+  animation-name: alEdaraZoomIn;
+}
+
+.slide-in-from-bottom {
+  animation-name: alEdaraSlideBottom;
+}
+
+.slide-in-from-top {
+  animation-name: alEdaraSlideTop;
+}
+
+.duration-75 {
+  --tw-duration: 15ms;
+  transition-duration: 15ms;
+  animation-duration: 15ms;
+}
+
+.duration-100 {
+  --tw-duration: 18ms;
+  transition-duration: 18ms;
+  animation-duration: 18ms;
+}
+
+.duration-150 {
+  --tw-duration: 20ms;
+  transition-duration: 20ms;
+  animation-duration: 20ms;
+}
+
+.duration-200 {
+  --tw-duration: 25ms;
+  transition-duration: 25ms;
+  animation-duration: 25ms;
+}
+
+.duration-300 {
+  --tw-duration: 30ms;
+  transition-duration: 30ms;
+  animation-duration: 30ms;
+}
+
+.duration-500 {
+  --tw-duration: 40ms;
+  transition-duration: 40ms;
+  animation-duration: 40ms;
+}
+
+.animate-scan-beam {
+  animation: alEdaraScanBeam 0.65s ease-in-out infinite;
+}
+
+/* Barcode camera video stability styling */
+#reader-camera-barcode-stream {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #000;
+}
+
+#reader-camera-barcode-stream video {
+  width: 100% !important;
+  height: 100% !important;
+  object-fit: cover !important;
+  display: block !important;
+  transform: translateZ(0);
+}
+
+#reader-camera-barcode-stream img {
+  display: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-in,
+  .animate-scan-beam {
+    animation: none !important;
+  }
+  button,
+  [role="button"],
+  a {
+    transition-duration: 0ms !important;
+  }
+}
+
+/* Custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 9999px;
+}
+.dark ::-webkit-scrollbar-thumb {
+  background: #334155;
+}
+
+/* Safe area padding for mobile notch/home indicators */
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 16px);
+}
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+@media print {
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-only {
+    display: block !important;
+  }
+}

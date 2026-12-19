@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f766e"/>
+      <stop offset="100%" stop-color="#115e59"/>
+    </linearGradient>
+    <linearGradient id="goldGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#fde047"/>
+      <stop offset="100%" stop-color="#eab308"/>
+    </linearGradient>
+  </defs>
+  <!-- Background with safe padding for maskable -->
+  <rect width="512" height="512" rx="110" fill="url(#bgGrad)"/>
+  
+  <!-- Outer subtle circular ring -->
+  <circle cx="256" cy="256" r="195" stroke="#2dd4bf" stroke-width="4" stroke-opacity="0.3" stroke-dasharray="8 8"/>
+  
+  <!-- Graduation Mortarboard / Academic Cap -->
+  <path d="M256 128 L390 196 L256 264 L122 196 Z" fill="#ffffff" filter="drop-shadow(0 4px 6px rgba(0,0,0,0.15))"/>
+  <path d="M346 225 V280 C346 320 256 348 256 348 C256 348 166 320 166 280 V225 L256 270 Z" fill="#e2e8f0"/>
+  
+  <!-- Tassel -->
+  <path d="M390 196 V284 L378 300 H402 L390 284" stroke="url(#goldGrad)" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <circle cx="390" cy="304" r="5" fill="#fde047"/>
+
+  <!-- Open Book & Ledger Ribbon below -->
+  <path d="M170 330 C206 320 240 330 256 344 C272 330 306 320 342 330 V396 C306 386 272 396 256 410 C240 396 206 386 170 396 Z" fill="#ffffff" fill-opacity="0.95"/>
+  <path d="M256 344 V410" stroke="#0f766e" stroke-width="4" stroke-linecap="round"/>
+
+  <!-- Bookmark Ribbon in Gold -->
+  <path d="M256 344 L276 376 L256 398" stroke="url(#goldGrad)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+</svg>
