@@ -159,6 +159,10 @@
   transform: translateZ(0);
 }
 
+#reader-camera-barcode-stream.camera-preview-mirrored video {
+  transform: scaleX(-1) translateZ(0);
+}
+
 #reader-camera-barcode-stream img {
   display: none !important;
 }

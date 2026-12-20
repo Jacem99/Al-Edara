@@ -315,6 +315,11 @@ export const WhatsAppGroupFileModal: React.FC<WhatsAppGroupFileModalProps> = ({
               </button>
             </div>
             <textarea
+              inputMode="text"
+              autoComplete="on"
+              autoCorrect="on"
+              autoCapitalize="sentences"
+              spellCheck={true}
               rows={5}
               value={caption}
               onChange={(e) => setCaption(e.target.value)}

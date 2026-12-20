@@ -614,6 +614,10 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
               </label>
               <div className="flex gap-2">
                 <input
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
                   type="password"
                   value={backupPassword}
                   onChange={(e) => setBackupPassword(e.target.value)}
@@ -667,6 +671,10 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
               إذا كانت النسخة مشفرة، اكتب كلمة المرور:
             </label>
             <input
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
               type="password"
               value={restorePasswordInput}
               onChange={(e) => setRestorePasswordInput(e.target.value)}

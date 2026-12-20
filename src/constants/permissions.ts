@@ -10,6 +10,16 @@ export type AppPermissionKey =
   | 'schedule'
   | 'teacher-profile'
   | 'staff-team'
+  | 'department_attendance_payroll'
+  | 'hr_manage_departments'
+  | 'hr_manage_employees'
+  | 'hr_record_attendance'
+  | 'hr_edit_attendance'
+  | 'hr_view_payroll'
+  | 'hr_edit_payroll'
+  | 'hr_approve_payroll'
+  | 'hr_mark_payroll_paid'
+  | 'hr_view_financial_reports'
   | 'files'
   | 'sounds'
   | 'storage-location'
@@ -19,7 +29,25 @@ export interface PermissionDefinition {
   key: AppPermissionKey;
   label: string;
   description: string;
+  sensitiveHr?: boolean;
 }
+
+export const HR_GRANULAR_PERMISSION_KEYS: readonly AppPermissionKey[] = [
+  'hr_manage_departments',
+  'hr_manage_employees',
+  'hr_record_attendance',
+  'hr_edit_attendance',
+  'hr_view_payroll',
+  'hr_edit_payroll',
+  'hr_approve_payroll',
+  'hr_mark_payroll_paid',
+  'hr_view_financial_reports',
+] as const;
+
+export const ALL_HR_SENSITIVE_PERMISSION_KEYS: readonly AppPermissionKey[] = [
+  'department_attendance_payroll',
+  ...HR_GRANULAR_PERMISSION_KEYS,
+] as const;
 
 export const APP_PERMISSIONS: PermissionDefinition[] = [
   {
@@ -73,9 +101,64 @@ export const APP_PERMISSIONS: PermissionDefinition[] = [
     description: 'تعديل اسم ورقم المستر وكلمة مرور التطبيق',
   },
   {
-    key: 'staff-team',
-    label: 'فريق العمل والصلاحيات',
-    description: 'تسجيل فرق العمل وتحديد صلاحيات كل قسم',
+    key: 'department_attendance_payroll',
+    label: 'إدارة الأقسام والموظفين (صلاحية كاملة)',
+    description: 'صلاحية شاملة للأقسام والموظفين والحضور والرواتب والتقارير المالية — لا تُمنح تلقائيًا',
+    sensitiveHr: true,
+  },
+  {
+    key: 'hr_manage_departments',
+    label: 'إدارة أقسام العمل وإعداداتها',
+    description: 'إنشاء وتعديل وتعطيل الأقسام ومواعيد العمل وسياسات التأخير',
+    sensitiveHr: true,
+  },
+  {
+    key: 'hr_manage_employees',
+    label: 'إدارة الموظفين والنقل',
+    description: 'إضافة وتعديل ونقل وتعطيل الموظفين وعرض ملفاتهم',
+    sensitiveHr: true,
+  },
+  {
+    key: 'hr_record_attendance',
+    label: 'تسجيل حضور الموظفين والإجازات',
+    description: 'تسجيل الحضور والانصراف والغياب والإجازات اليومية',
+    sensitiveHr: true,
+  },
+  {
+    key: 'hr_edit_attendance',
+    label: 'تعديل حضور الموظفين والعطلات',
+    description: 'تصحيح سجلات الحضور مع التدقيق وإدارة العطلات الرسمية',
+    sensitiveHr: true,
+  },
+  {
+    key: 'hr_view_payroll',
+    label: 'عرض رواتب الموظفين',
+    description: 'الاطلاع على الرواتب الشهرية وسجل الرواتب دون تعديل',
+    sensitiveHr: true,
+  },
+  {
+    key: 'hr_edit_payroll',
+    label: 'تعديل الرواتب والتسويات',
+    description: 'تغيير راتب موظف وإنشاء مسودات الرواتب وإضافة تسويات موثقة',
+    sensitiveHr: true,
+  },
+  {
+    key: 'hr_approve_payroll',
+    label: 'اعتماد الرواتب الشهرية',
+    description: 'تحويل مسودات الرواتب إلى حالة معتمد (Approved)',
+    sensitiveHr: true,
+  },
+  {
+    key: 'hr_mark_payroll_paid',
+    label: 'تسجيل دفع الرواتب',
+    description: 'تسجيل صرف الرواتب المعتمدة وتحويلها إلى مدفوع (Paid)',
+    sensitiveHr: true,
+  },
+  {
+    key: 'hr_view_financial_reports',
+    label: 'عرض التقارير المالية للموظفين',
+    description: 'الاطلاع على الإجماليات المالية وطباعة/تصدير تقارير الرواتب',
+    sensitiveHr: true,
   },
   {
     key: 'files',
@@ -101,9 +184,28 @@ export const APP_PERMISSIONS: PermissionDefinition[] = [
 
 export const ALL_PERMISSION_KEYS: AppPermissionKey[] = APP_PERMISSIONS.map((p) => p.key);
 
+/**
+ * Keys assigned by the "تحديد الكل" button in StaffTeamView.
+ * Explicitly excludes all HR & payroll permissions so they are never granted accidentally.
+ */
+export const STANDARD_NON_HR_PERMISSION_KEYS: AppPermissionKey[] = APP_PERMISSIONS
+  .filter((p) => !p.sensitiveHr)
+  .map((p) => p.key);
+
+const HR_SENSITIVE_KEY_SET: ReadonlySet<string> = new Set(ALL_HR_SENSITIVE_PERMISSION_KEYS);
+
+export function hasAnyHrModulePermission(permissions: readonly string[] | null): boolean {
+  if (permissions === null) return true; // Admin
+  return permissions.some((key) => HR_SENSITIVE_KEY_SET.has(key));
+}
+
 export function isTabPermitted(tab: string, permissions: string[] | null): boolean {
+  if (tab === 'staff-team') return false;
   if (tab === 'about') return true;
   if (!permissions) return true; // null means full Admin access
+  if (tab === 'hr-departments' || tab === 'department_attendance_payroll') {
+    return hasAnyHrModulePermission(permissions);
+  }
   // 'subjects' shares permission with 'centers'
   const requiredKey = tab === 'subjects' ? 'centers' : tab;
   return permissions.includes(requiredKey);

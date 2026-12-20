@@ -21,7 +21,23 @@ import {
   dbExecuteBatch as clientDbExecuteBatch,
   dbTransaction as clientDbTransaction,
 } from './databaseClient';
-import { applyStructuredMigrations } from './migrations';
+import { applyStructuredMigrations, CURRENT_SCHEMA_VERSION } from './migrations';
+import {
+  ALL_BACKUP_TABLES,
+  HR_PAYROLL_TABLES,
+  type RestoreBackupOptions,
+  type RestoreBackupResult,
+} from './schemaConstants';
+import {
+  assertForeignKeyIntegrity,
+  captureHrTablesSnapshot,
+  hasAnyRowsInSnapshot,
+  insertAllowlistedTablesInTx,
+  isLegacyPreV3BinarySchema,
+  isLegacyPreV3JsonTables,
+  mergePreservedHrSnapshotInTx,
+  type HrTablesSnapshot,
+} from './backupHelpers';
 import {
   NATIVE_SQLITE_DB_NAME,
   NativeSqliteAdapter,
@@ -1478,6 +1494,17 @@ interface SectionSnapshotTables {
   customTemplates: Record<string, any>[];
   waLogs: Record<string, any>[];
   backupHistory: Record<string, any>[];
+  departments: Record<string, any>[];
+  staffEmployees: Record<string, any>[];
+  departmentMemberships: Record<string, any>[];
+  employeeSalaryHistory: Record<string, any>[];
+  employeeAttendanceRecords: Record<string, any>[];
+  employeeAttendanceAuditLogs: Record<string, any>[];
+  employeePayrollRecords: Record<string, any>[];
+  employeePayrollAdjustments: Record<string, any>[];
+  hrHolidays: Record<string, any>[];
+  hrLeaveRecords: Record<string, any>[];
+  hrAuditLogs: Record<string, any>[];
 }
 
 function buildSectionSnapshotsFromTables(tables: SectionSnapshotTables): SectionBuildResult[] {
@@ -1497,6 +1524,17 @@ function buildSectionSnapshotsFromTables(tables: SectionSnapshotTables): Section
     customTemplates,
     waLogs,
     backupHistory,
+    departments,
+    staffEmployees,
+    departmentMemberships,
+    employeeSalaryHistory,
+    employeeAttendanceRecords,
+    employeeAttendanceAuditLogs,
+    employeePayrollRecords,
+    employeePayrollAdjustments,
+    hrHolidays,
+    hrLeaveRecords,
+    hrAuditLogs,
   } = tables;
   const teacherRow = teacherSettingsRows[0] || {};
 
@@ -1797,7 +1835,10 @@ function buildSectionSnapshotsFromTables(tables: SectionSnapshotTables): Section
       '12_فريق_العمل_والصلاحيات.json',
       'staff_team',
       staff.length,
-      staff
+      staff.map(({ password, ...safeRow }) => ({
+        ...safeRow,
+        has_password: Boolean(password && String(password).trim()),
+      }))
     ),
     pack(
       'sounds',
@@ -1849,6 +1890,37 @@ function buildSectionSnapshotsFromTables(tables: SectionSnapshotTables): Section
             : 'light',
       }
     ),
+    pack(
+      'hr-departments-payroll',
+      'الأقسام والموظفين والحضور والرواتب',
+      'أقسام العمل، ملفات الموظفين، العضويات، تاريخ الرواتب، حضور الموظفين، سجل التدقيق، مسيرات الرواتب والتعديلات، العطلات، الإجازات، وسجل تدقيق الموارد البشرية',
+      '16_الأقسام_والموظفين_والرواتب.json',
+      HR_PAYROLL_TABLES.join(', '),
+      departments.length +
+        staffEmployees.length +
+        departmentMemberships.length +
+        employeeSalaryHistory.length +
+        employeeAttendanceRecords.length +
+        employeeAttendanceAuditLogs.length +
+        employeePayrollRecords.length +
+        employeePayrollAdjustments.length +
+        hrHolidays.length +
+        hrLeaveRecords.length +
+        hrAuditLogs.length,
+      {
+        departments,
+        staff_employees: staffEmployees,
+        department_memberships: departmentMemberships,
+        employee_salary_history: employeeSalaryHistory,
+        employee_attendance_records: employeeAttendanceRecords,
+        employee_attendance_audit_logs: employeeAttendanceAuditLogs,
+        employee_payroll_records: employeePayrollRecords,
+        employee_payroll_adjustments: employeePayrollAdjustments,
+        hr_holidays: hrHolidays,
+        hr_leave_records: hrLeaveRecords,
+        hr_audit_logs: hrAuditLogs,
+      }
+    ),
   ];
 }
 
@@ -1868,6 +1940,17 @@ function buildAllSectionSnapshots(db: Database): SectionBuildResult[] {
     customTemplates: selectRowsSync(db, 'SELECT * FROM custom_message_templates ORDER BY id ASC'),
     waLogs: selectRowsSync(db, 'SELECT * FROM whatsapp_logs ORDER BY id ASC'),
     backupHistory: selectRowsSync(db, 'SELECT * FROM backup_history ORDER BY id ASC'),
+    departments: selectRowsSync(db, 'SELECT * FROM departments ORDER BY id ASC'),
+    staffEmployees: selectRowsSync(db, 'SELECT * FROM staff_employees ORDER BY id ASC'),
+    departmentMemberships: selectRowsSync(db, 'SELECT * FROM department_memberships ORDER BY id ASC'),
+    employeeSalaryHistory: selectRowsSync(db, 'SELECT * FROM employee_salary_history ORDER BY id ASC'),
+    employeeAttendanceRecords: selectRowsSync(db, 'SELECT * FROM employee_attendance_records ORDER BY id ASC'),
+    employeeAttendanceAuditLogs: selectRowsSync(db, 'SELECT * FROM employee_attendance_audit_logs ORDER BY id ASC'),
+    employeePayrollRecords: selectRowsSync(db, 'SELECT * FROM employee_payroll_records ORDER BY id ASC'),
+    employeePayrollAdjustments: selectRowsSync(db, 'SELECT * FROM employee_payroll_adjustments ORDER BY id ASC'),
+    hrHolidays: selectRowsSync(db, 'SELECT * FROM hr_holidays ORDER BY id ASC'),
+    hrLeaveRecords: selectRowsSync(db, 'SELECT * FROM hr_leave_records ORDER BY id ASC'),
+    hrAuditLogs: selectRowsSync(db, 'SELECT * FROM hr_audit_logs ORDER BY id ASC'),
   });
 }
 
@@ -1894,6 +1977,17 @@ async function buildAllSectionSnapshotsAsync(): Promise<SectionBuildResult[]> {
     customTemplates,
     waLogs,
     backupHistory,
+    departments,
+    staffEmployees,
+    departmentMemberships,
+    employeeSalaryHistory,
+    employeeAttendanceRecords,
+    employeeAttendanceAuditLogs,
+    employeePayrollRecords,
+    employeePayrollAdjustments,
+    hrHolidays,
+    hrLeaveRecords,
+    hrAuditLogs,
   ] = await Promise.all([
     safeQuery('SELECT * FROM students ORDER BY id ASC'),
     safeQuery('SELECT * FROM attendance_records ORDER BY id ASC'),
@@ -1909,6 +2003,17 @@ async function buildAllSectionSnapshotsAsync(): Promise<SectionBuildResult[]> {
     safeQuery('SELECT * FROM custom_message_templates ORDER BY id ASC'),
     safeQuery('SELECT * FROM whatsapp_logs ORDER BY id ASC'),
     safeQuery('SELECT * FROM backup_history ORDER BY id ASC'),
+    safeQuery('SELECT * FROM departments ORDER BY id ASC'),
+    safeQuery('SELECT * FROM staff_employees ORDER BY id ASC'),
+    safeQuery('SELECT * FROM department_memberships ORDER BY id ASC'),
+    safeQuery('SELECT * FROM employee_salary_history ORDER BY id ASC'),
+    safeQuery('SELECT * FROM employee_attendance_records ORDER BY id ASC'),
+    safeQuery('SELECT * FROM employee_attendance_audit_logs ORDER BY id ASC'),
+    safeQuery('SELECT * FROM employee_payroll_records ORDER BY id ASC'),
+    safeQuery('SELECT * FROM employee_payroll_adjustments ORDER BY id ASC'),
+    safeQuery('SELECT * FROM hr_holidays ORDER BY id ASC'),
+    safeQuery('SELECT * FROM hr_leave_records ORDER BY id ASC'),
+    safeQuery('SELECT * FROM hr_audit_logs ORDER BY id ASC'),
   ]);
 
   return buildSectionSnapshotsFromTables({
@@ -1926,6 +2031,17 @@ async function buildAllSectionSnapshotsAsync(): Promise<SectionBuildResult[]> {
     customTemplates,
     waLogs,
     backupHistory,
+    departments,
+    staffEmployees,
+    departmentMemberships,
+    employeeSalaryHistory,
+    employeeAttendanceRecords,
+    employeeAttendanceAuditLogs,
+    employeePayrollRecords,
+    employeePayrollAdjustments,
+    hrHolidays,
+    hrLeaveRecords,
+    hrAuditLogs,
   });
 }
 
@@ -2236,216 +2352,6 @@ export async function getStorageAuditSummary(): Promise<StorageAuditSummary> {
     integrity,
   };
 }
-
-// Database Schema
-const SCHEMA_SQL = `
-PRAGMA foreign_keys = ON;
-
-CREATE TABLE IF NOT EXISTS teachers_settings (
-  id INTEGER PRIMARY KEY CHECK (id = 1),
-  teacher_name TEXT NOT NULL,
-  subject_name TEXT NOT NULL,
-  phone TEXT NOT NULL,
-  app_password TEXT,
-  invoice_footer TEXT,
-  whatsapp_attendance_template TEXT NOT NULL,
-  whatsapp_absence_template TEXT NOT NULL,
-  whatsapp_general_template TEXT NOT NULL,
-  whatsapp_report_template TEXT NOT NULL,
-  whatsapp_excellence_template TEXT DEFAULT 'السلام عليكم ولي أمر الطالب/ة: {STUDENT_NAME}\nيسعدنا إبلاغكم بأن الطالب قد تميز وتألق في حصة اليوم {DATE} بمادة {SUBJECT_NAME} في مجموعة {GROUP_NAME}، وقدم تفاعلاً ومشاركة ممتازة ونموذجية استحق عليها التقدير 🌟👏.\nمع تحيات: مستر {TEACHER_NAME}\n📱 {TEACHER_PHONE}',
-  whatsapp_missing_tools_template TEXT,
-  whatsapp_complaint_template TEXT DEFAULT 'السلام عليكم ولي أمر الطالب/ة: {STUDENT_NAME}\nنحيطكم علماً بأن الطالب لم يكن في كامل تركيزه خلال حصة اليوم {DATE} بمادة {SUBJECT_NAME} في مجموعة {GROUP_NAME}، وحين تم اختباره شفوياً فيما تم شرحه من المستر فشل في الاختبار ولم يتمكن من الإجابة، وقد تم تنبيه الطالب لأكثر من مرة خلال الحصة للتركيز والالتزام. يرجى المتابعة والحرص معه في المنزل.\nمع تحيات مستر: {TEACHER_NAME}\n📱 {TEACHER_PHONE}',
-  whatsapp_group_template TEXT DEFAULT '📢 إعلان هام لطلاب مجموعة: {GROUP_NAME}\n📚 مادة: {SUBJECT_NAME} | 📅 التاريخ: {DATE}\n\n{MESSAGE_CONTENT}\n\nمع تحيات مستر: {TEACHER_NAME}\n📱 للتواصل: {TEACHER_PHONE}',
-  whatsapp_compensation_template TEXT,
-  whatsapp_exam_uncompleted_template TEXT,
-  whatsapp_exam_grade_template TEXT,
-  whatsapp_high_score_template TEXT,
-  whatsapp_exam_codes_file_template TEXT,
-  whatsapp_payment_template TEXT,
-  whatsapp_unpaid_months_template TEXT,
-  whatsapp_qr_template TEXT,
-  whatsapp_student_chat_template TEXT,
-  whatsapp_center_quick_template TEXT,
-  whatsapp_center_direct_template TEXT,
-  whatsapp_staff_chat_template TEXT,
-  sound_preferences TEXT,
-  currency_symbol TEXT DEFAULT 'ج.م',
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS staff_team (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  department TEXT NOT NULL,
-  member_name TEXT NOT NULL,
-  phone TEXT NOT NULL,
-  password TEXT,
-  permissions TEXT DEFAULT '[]',
-  notes TEXT,
-  is_active INTEGER DEFAULT 1,
-  created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS whatsapp_group_links (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  group_name TEXT NOT NULL,
-  group_link TEXT NOT NULL,
-  educational_group_id INTEGER REFERENCES educational_groups(id) ON DELETE SET NULL,
-  notes TEXT,
-  created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS custom_message_templates (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  title TEXT NOT NULL,
-  content TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS subjects (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT NOT NULL UNIQUE,
-  stage TEXT,
-  notes TEXT,
-  created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS educational_centers (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT NOT NULL,
-  location TEXT,
-  teacher_name TEXT,
-  teacher_phone TEXT,
-  assistant_name TEXT,
-  notes TEXT,
-  created_at TEXT NOT NULL,
-  is_active INTEGER DEFAULT 1
-);
-
-CREATE TABLE IF NOT EXISTS educational_groups (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  center_id INTEGER NOT NULL REFERENCES educational_centers(id) ON DELETE RESTRICT,
-  name TEXT NOT NULL,
-  stage TEXT NOT NULL,
-  grade TEXT NOT NULL,
-  subject TEXT NOT NULL,
-  lesson_days TEXT NOT NULL, -- JSON string
-  day_schedules TEXT, -- JSON map of day -> {start_time, end_time}
-  weekly_days_count INTEGER DEFAULT 2,
-  hours_count INTEGER DEFAULT 2,
-  start_time TEXT NOT NULL,
-  end_time TEXT NOT NULL,
-  price_per_lesson REAL DEFAULT 0,
-  monthly_price REAL DEFAULT 0,
-  whatsapp_group_link TEXT,
-  notes TEXT,
-  created_at TEXT NOT NULL,
-  is_active INTEGER DEFAULT 1
-);
-
-CREATE TABLE IF NOT EXISTS students (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  student_code INTEGER UNIQUE NOT NULL,
-  full_name TEXT NOT NULL,
-  group_id INTEGER NOT NULL REFERENCES educational_groups(id) ON DELETE RESTRICT,
-  center_id INTEGER NOT NULL REFERENCES educational_centers(id) ON DELETE RESTRICT,
-  stage TEXT NOT NULL,
-  grade TEXT NOT NULL,
-  parent_whatsapp TEXT DEFAULT '',
-  student_phone TEXT,
-  registration_date TEXT NOT NULL,
-  has_sibling INTEGER DEFAULT 0,
-  discount_type TEXT DEFAULT 'none',
-  discount_value REAL DEFAULT 0,
-  notes TEXT,
-  is_archived INTEGER DEFAULT 0,
-  created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS attendance_records (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
-  group_id INTEGER NOT NULL REFERENCES educational_groups(id) ON DELETE CASCADE,
-  center_id INTEGER NOT NULL REFERENCES educational_centers(id) ON DELETE CASCADE,
-  lesson_date TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('present', 'absent')),
-  attendance_time TEXT,
-  homework_status TEXT DEFAULT 'completed',
-  teacher_notes TEXT,
-  session_number INTEGER,
-  created_at TEXT NOT NULL,
-  updated_at TEXT,
-  UNIQUE(student_id, lesson_date, group_id)
-);
-
-CREATE TABLE IF NOT EXISTS payments (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  invoice_number TEXT UNIQUE NOT NULL,
-  student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE RESTRICT,
-  group_id INTEGER NOT NULL REFERENCES educational_groups(id) ON DELETE RESTRICT,
-  center_id INTEGER NOT NULL REFERENCES educational_centers(id) ON DELETE RESTRICT,
-  payment_type TEXT NOT NULL CHECK (payment_type IN ('lesson', 'monthly', 'booklet', 'other')),
-  amount REAL NOT NULL,
-  payment_date TEXT NOT NULL,
-  payment_time TEXT NOT NULL,
-  associated_period TEXT NOT NULL,
-  notes TEXT,
-  created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS exams (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  center_id INTEGER NOT NULL REFERENCES educational_centers(id) ON DELETE CASCADE,
-  group_id INTEGER NOT NULL REFERENCES educational_groups(id) ON DELETE CASCADE,
-  exam_name TEXT NOT NULL,
-  month TEXT NOT NULL,
-  week_number INTEGER NOT NULL CHECK (week_number BETWEEN 1 AND 5),
-  exam_date TEXT NOT NULL,
-  max_score REAL NOT NULL,
-  is_no_exam INTEGER DEFAULT 0,
-  created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS exam_grades (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  exam_id INTEGER NOT NULL REFERENCES exams(id) ON DELETE CASCADE,
-  student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
-  score REAL,
-  is_absent INTEGER DEFAULT 0,
-  notes TEXT,
-  created_at TEXT NOT NULL,
-  UNIQUE(exam_id, student_id)
-);
-
-CREATE TABLE IF NOT EXISTS whatsapp_logs (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  recipient_name TEXT NOT NULL,
-  phone_number TEXT NOT NULL,
-  message_type TEXT NOT NULL,
-  message_content TEXT NOT NULL,
-  status TEXT NOT NULL,
-  created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS backup_history (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  backup_name TEXT NOT NULL,
-  file_size INTEGER NOT NULL,
-  record_count INTEGER NOT NULL,
-  created_at TEXT NOT NULL,
-  status TEXT NOT NULL
-);
-
--- Indexes for lightning-fast offline search & query performance
-CREATE INDEX IF NOT EXISTS idx_students_code ON students(student_code);
-CREATE INDEX IF NOT EXISTS idx_students_group ON students(group_id);
-CREATE INDEX IF NOT EXISTS idx_students_center ON students(center_id);
-CREATE INDEX IF NOT EXISTS idx_attendance_date ON attendance_records(lesson_date);
-CREATE INDEX IF NOT EXISTS idx_attendance_student ON attendance_records(student_id);
-CREATE INDEX IF NOT EXISTS idx_payments_date ON payments(payment_date);
-CREATE INDEX IF NOT EXISTS idx_payments_student ON payments(student_id);
-CREATE INDEX IF NOT EXISTS idx_exams_group_month ON exams(group_id, month);
-`;
 
 // Production initialization uses structured schema migrations in src/db/migrations.ts
 // which create tables/indexes and only operational default teachers_settings (id = 1)
@@ -3101,33 +3007,18 @@ export async function exportSqliteBinary(): Promise<Uint8Array> {
 }
 
 /**
- * Exports complete JSON backup with metadata, tables, and optional password hash
+ * Exports complete JSON backup with metadata, tables (core + HR/Payroll), and optional password hash
  */
 export async function exportCompleteBackupArchive(password?: string): Promise<string> {
   await getDatabase();
 
-  const tables = [
-    'teachers_settings',
-    'staff_team',
-    'subjects',
-    'educational_centers',
-    'educational_groups',
-    'whatsapp_group_links',
-    'students',
-    'attendance_records',
-    'payments',
-    'exams',
-    'exam_grades',
-    'custom_message_templates',
-    'whatsapp_logs',
-    'backup_history',
-  ];
+  const tables = ALL_BACKUP_TABLES;
 
   const tableData: Record<string, any[]> = {};
   let totalRecords = 0;
 
   for (const table of tables) {
-    const rows = await dbQuery(`SELECT * FROM ${table}`);
+    const rows = await dbQuery(`SELECT * FROM "${table}"`);
     tableData[table] = rows;
     totalRecords += rows.length;
   }
@@ -3144,6 +3035,8 @@ export async function exportCompleteBackupArchive(password?: string): Promise<st
   const backupPayload = {
     app: 'Al-Edara (الإدارة)',
     version: '1.0.0',
+    schemaVersion: CURRENT_SCHEMA_VERSION,
+    hrTablesIncluded: true,
     timestamp: new Date().toISOString(),
     recordCount: totalRecords,
     hasPassword: !!password,
@@ -3162,22 +3055,103 @@ export async function exportCompleteBackupArchive(password?: string): Promise<st
   return JSON.stringify(backupPayload, null, 2);
 }
 
+function createLocalSqlJsExecutor(db: Database) {
+  const localAdapter = createSqlJsAdapter(
+    () => db,
+    async () => db,
+    async () => undefined
+  );
+  const directExecutor: DbExecutor = {
+    query: <T = Record<string, any>>(sql: string, params: SqlParam[] = []) =>
+      localAdapter.query<T>(sql, params),
+    queryOne: async <T = Record<string, any>>(sql: string, params: SqlParam[] = []) => {
+      const rows = await localAdapter.query<T>(sql, params);
+      return rows.length > 0 ? rows[0] : null;
+    },
+    run: (sql: string, params: SqlParam[] = []) =>
+      localAdapter.run(sql, params, { inActiveTransaction: false }),
+    executeBatch: (statements: SqlStatementBatchItem[]) =>
+      localAdapter.executeBatch(statements, { inActiveTransaction: false }),
+    executeScript: (sql: string) =>
+      localAdapter.executeScript(sql, { inActiveTransaction: false }),
+  };
+
+  const runInTx = async <T>(fn: (tx: TransactionRunner) => Promise<T>): Promise<T> => {
+    await localAdapter.beginTransaction();
+    const tx: TransactionRunner = {
+      isTransaction: true,
+      query: <R = Record<string, any>>(sql: string, params: SqlParam[] = []) =>
+        localAdapter.query<R>(sql, params),
+      queryOne: async <R = Record<string, any>>(sql: string, params: SqlParam[] = []) => {
+        const rows = await localAdapter.query<R>(sql, params);
+        return rows.length > 0 ? rows[0] : null;
+      },
+      run: (sql: string, params: SqlParam[] = []) =>
+        localAdapter.run(sql, params, { inActiveTransaction: true }),
+      executeBatch: (statements: SqlStatementBatchItem[]) =>
+        localAdapter.executeBatch(statements, { inActiveTransaction: true }),
+      executeScript: (sql: string) =>
+        localAdapter.executeScript(sql, { inActiveTransaction: true }),
+    };
+    try {
+      const res = await fn(tx);
+      await localAdapter.commitTransaction();
+      return res;
+    } catch (err) {
+      await localAdapter.rollbackTransaction();
+      throw err;
+    }
+  };
+
+  return { directExecutor, runInTx };
+}
+
+async function detectPreV3BinaryOnSqlJs(db: Database): Promise<boolean> {
+  const { directExecutor } = createLocalSqlJsExecutor(db);
+  const tableRows = await directExecutor.query<{ name: string }>(
+    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+  );
+  const tableSet = new Set(tableRows.map((r) => String(r.name)));
+  const versionsSet = new Set<number>();
+  if (tableSet.has('schema_migrations')) {
+    const versionRows = await directExecutor.query<{ version: number }>(
+      'SELECT version FROM schema_migrations;'
+    );
+    for (const vr of versionRows) {
+      const v = Number(vr.version);
+      if (Number.isFinite(v) && v > 0) versionsSet.add(v);
+    }
+  }
+  return isLegacyPreV3BinarySchema(tableSet, versionsSet);
+}
+
 /**
- * Restores a SQLite database from either raw Uint8Array (.db) or JSON backup
+ * Restores a SQLite database from either raw Uint8Array (.db) or JSON backup.
+ * Defaults to legacyHrPolicy: 'preserve_existing' so restoring pre-v3 backups
+ * never silently wipes existing HR/Payroll data.
  */
 export async function restoreCompleteBackup(
   fileContent: Uint8Array | string,
-  providedPassword?: string
-): Promise<{ success: boolean; message: string; recordCount: number }> {
+  providedPassword?: string,
+  options?: RestoreBackupOptions
+): Promise<RestoreBackupResult> {
+  const legacyHrPolicy = options?.legacyHrPolicy ?? 'preserve_existing';
+
   return withDbLock(async () => {
     if (isCapacitorNativeApp()) {
       await getDatabase();
       const nativeAdapter = getNativeSqliteAdapter();
+      const preservedHrSnapshot: HrTablesSnapshot | undefined =
+        legacyHrPolicy === 'preserve_existing'
+          ? await nativeAdapter.captureActiveHrSnapshot()
+          : undefined;
 
       if (fileContent instanceof Uint8Array) {
         const res = await nativeAdapter.atomicReplaceNativeDatabase(fileContent, {
           savePreRestoreBackup: true,
           contextLabel: 'ملف قاعدة بيانات SQLite (.db)',
+          preservedHrSnapshot,
+          legacyHrPolicy,
         });
         nativeMigrationsCompleted = true;
         lastNativeSectionSignatures.clear();
@@ -3193,8 +3167,13 @@ export async function restoreCompleteBackup(
         }
         return {
           success: true,
-          message: 'تم استعادة قاعدة بيانات SQLite الأصلية بنجاح تام، وحفظها بشكل دائم على الجهاز.',
+          message: res.preservedHrTables
+            ? `تم استعادة قاعدة بيانات SQLite الأصلية بنجاح مع الحفاظ على بيانات الأقسام والرواتب الحالية (${res.preservedHrRecordCount} سجل).`
+            : 'تم استعادة قاعدة بيانات SQLite الأصلية بنجاح تام، وحفظها بشكل دائم على الجهاز.',
           recordCount: res.studentCount,
+          preservedHrTables: res.preservedHrTables,
+          preservedHrRecordCount: res.preservedHrRecordCount,
+          isLegacyPreV3Backup: res.isLegacyPreV3Backup,
         };
       }
 
@@ -3209,7 +3188,13 @@ export async function restoreCompleteBackup(
         }
       }
 
-      let restoredStats: { studentCount: number; verifiedCounts: Record<string, number> };
+      let restoredStats: {
+        studentCount: number;
+        verifiedCounts: Record<string, number>;
+        isLegacyPreV3Backup: boolean;
+        preservedHrTables: boolean;
+        preservedHrRecordCount: number;
+      };
       if (payload.sqliteBase64) {
         const binaryStr = atob(payload.sqliteBase64);
         const bytes = new Uint8Array(binaryStr.length);
@@ -3219,9 +3204,15 @@ export async function restoreCompleteBackup(
         restoredStats = await nativeAdapter.atomicReplaceNativeDatabase(bytes, {
           savePreRestoreBackup: true,
           contextLabel: 'أرشيف JSON المضمن',
+          preservedHrSnapshot,
+          legacyHrPolicy,
         });
       } else if (payload.tables && typeof payload.tables === 'object') {
-        restoredStats = await nativeAdapter.atomicRestoreFromTablesSnapshot(payload.tables);
+        restoredStats = await nativeAdapter.atomicRestoreFromTablesSnapshot(payload.tables, {
+          schemaVersion: payload.schemaVersion,
+          preservedHrSnapshot,
+          legacyHrPolicy,
+        });
       } else {
         throw new Error('محتوى النسخة الاحتياطية فارغ أو تالف');
       }
@@ -3241,14 +3232,25 @@ export async function restoreCompleteBackup(
 
       return {
         success: true,
-        message: 'تم استعادة جميع البيانات في قاعدة SQLite الأصلية بنجاح تام.',
+        message: restoredStats.preservedHrTables
+          ? `تم استعادة جميع البيانات في قاعدة SQLite الأصلية مع الحفاظ على بيانات الأقسام والرواتب الحالية (${restoredStats.preservedHrRecordCount} سجل).`
+          : 'تم استعادة جميع البيانات في قاعدة SQLite الأصلية بنجاح تام.',
         recordCount: payload.recordCount || restoredStats.studentCount,
+        preservedHrTables: restoredStats.preservedHrTables,
+        preservedHrRecordCount: restoredStats.preservedHrRecordCount,
+        isLegacyPreV3Backup: restoredStats.isLegacyPreV3Backup,
       };
     }
 
     const currentDb = await getDatabase();
     if (!currentDb) {
       throw new Error('قاعدة بيانات الويب غير مهيأة.');
+    }
+
+    let preservedHrSnapshot: HrTablesSnapshot | undefined;
+    if (legacyHrPolicy === 'preserve_existing') {
+      const { directExecutor: activeExecutor } = createLocalSqlJsExecutor(currentDb);
+      preservedHrSnapshot = await captureHrTablesSnapshot(activeExecutor);
     }
 
     try {
@@ -3264,37 +3266,61 @@ export async function restoreCompleteBackup(
     const SQL = await getSqlEngine();
 
     if (fileContent instanceof Uint8Array) {
+      let testDb: Database | null = null;
       try {
         const headerStr = String.fromCharCode(...fileContent.subarray(0, 15));
         if (headerStr !== 'SQLite format 3') {
           throw new Error('الملف المحدد ليس ملف قاعدة بيانات SQLite صالح');
         }
 
-        const testDb = new SQL.Database(fileContent);
+        testDb = new SQL.Database(fileContent);
         const integrity = testDb.exec('PRAGMA integrity_check;');
         if (!integrity.length || integrity[0].values[0][0] !== 'ok') {
-          testDb.close();
           throw new Error('فحص سلامة قاعدة البيانات أظهر أخطاء أو تلف في الملف');
         }
 
         const tablesCheck = testDb.exec("SELECT name FROM sqlite_master WHERE type='table';");
         const foundTables = tablesCheck.length > 0 ? tablesCheck[0].values.map((v) => v[0]) : [];
         if (!foundTables.includes('students') || !foundTables.includes('teachers_settings')) {
-          testDb.close();
           throw new Error('الملف لا يحتوي على جداول نظام الإدارة المطلوبة');
         }
 
+        const isLegacyPreV3Backup = await detectPreV3BinaryOnSqlJs(testDb);
         await runMigrationsOnDatabase(testDb);
 
+        let preservedHrTables = false;
+        let preservedHrRecordCount = 0;
+        if (
+          isLegacyPreV3Backup &&
+          legacyHrPolicy === 'preserve_existing' &&
+          preservedHrSnapshot &&
+          hasAnyRowsInSnapshot(preservedHrSnapshot)
+        ) {
+          const { runInTx } = createLocalSqlJsExecutor(testDb);
+          const mergeRes = await runInTx((tx) =>
+            mergePreservedHrSnapshotInTx(tx, preservedHrSnapshot!)
+          );
+          preservedHrTables = mergeRes.mergedCount > 0;
+          preservedHrRecordCount = mergeRes.mergedCount;
+        }
+
+        const { directExecutor: testExecutor } = createLocalSqlJsExecutor(testDb);
+        await assertForeignKeyIntegrity(testExecutor, 'restore binary');
+
+        const countResult = testDb.exec('SELECT count(*) FROM students;');
+        const studentCount = countResult.length > 0 ? Number(countResult[0].values[0][0]) : 0;
+
+        const finalizedDb = testDb;
+        testDb = null;
         if (sqlDatabase) {
           sqlDatabase.close();
         }
-        sqlDatabase = testDb;
+        sqlDatabase = finalizedDb;
         lastOpfsSectionSignatures.clear();
         lastAppFolderSectionSignatures.clear();
         lastServerSectionSignatures.clear();
         lastNativeSectionSignatures.clear();
-        await enqueuePersist(testDb.export(), { awaitAllMirrors: true });
+        await enqueuePersist(finalizedDb.export(), { awaitAllMirrors: true });
         if (typeof window !== 'undefined') {
           window.dispatchEvent(
             new CustomEvent('al-edara-db-synced', {
@@ -3303,20 +3329,30 @@ export async function restoreCompleteBackup(
           );
         }
 
-        const countResult = testDb.exec('SELECT count(*) FROM students;');
-        const studentCount = countResult.length > 0 ? Number(countResult[0].values[0][0]) : 0;
-
         return {
           success: true,
-          message: 'تم استعادة قاعدة بيانات SQLite بنجاح تام، وحفظها بشكل دائم على ملفات الجهاز.',
+          message: preservedHrTables
+            ? `تم استعادة قاعدة بيانات SQLite بنجاح مع الحفاظ على بيانات الأقسام والرواتب الحالية (${preservedHrRecordCount} سجل).`
+            : 'تم استعادة قاعدة بيانات SQLite بنجاح تام، وحفظها بشكل دائم على ملفات الجهاز.',
           recordCount: studentCount,
+          preservedHrTables,
+          preservedHrRecordCount,
+          isLegacyPreV3Backup,
         };
       } catch (e: any) {
+        if (testDb) {
+          try {
+            testDb.close();
+          } catch {
+            // ignore close error
+          }
+        }
         console.error('Restore binary error:', e);
         throw new Error(e.message || 'فشل استعادة ملف قاعدة البيانات');
       }
     }
 
+    let restoredDb: Database | null = null;
     try {
       const payload = JSON.parse(fileContent);
       if (!payload.app || !payload.app.includes('Al-Edara')) {
@@ -3330,7 +3366,9 @@ export async function restoreCompleteBackup(
         }
       }
 
-      let restoredDb: Database;
+      let isLegacyPreV3Backup = false;
+      let preservedHrTables = false;
+      let preservedHrRecordCount = 0;
 
       if (payload.sqliteBase64) {
         const binaryStr = atob(payload.sqliteBase64);
@@ -3340,47 +3378,79 @@ export async function restoreCompleteBackup(
         }
 
         restoredDb = new SQL.Database(bytes);
-      } else if (payload.tables) {
+        isLegacyPreV3Backup = await detectPreV3BinaryOnSqlJs(restoredDb);
+        await runMigrationsOnDatabase(restoredDb);
+        if (
+          isLegacyPreV3Backup &&
+          legacyHrPolicy === 'preserve_existing' &&
+          preservedHrSnapshot &&
+          hasAnyRowsInSnapshot(preservedHrSnapshot)
+        ) {
+          const { runInTx } = createLocalSqlJsExecutor(restoredDb);
+          const mergeRes = await runInTx((tx) =>
+            mergePreservedHrSnapshotInTx(tx, preservedHrSnapshot!)
+          );
+          preservedHrTables = mergeRes.mergedCount > 0;
+          preservedHrRecordCount = mergeRes.mergedCount;
+        }
+      } else if (payload.tables && typeof payload.tables === 'object') {
         restoredDb = new SQL.Database();
-        restoredDb.exec(SCHEMA_SQL);
-        restoredDb.run('PRAGMA foreign_keys = OFF;');
+        await runMigrationsOnDatabase(restoredDb);
+        isLegacyPreV3Backup = isLegacyPreV3JsonTables(payload.tables, payload.schemaVersion);
 
-        for (const [table, rows] of Object.entries(payload.tables as Record<string, any[]>)) {
-          if (!Array.isArray(rows) || rows.length === 0) continue;
-          for (const row of rows) {
-            const columns = Object.keys(row);
-            const placeholders = columns.map(() => '?').join(', ');
-            const values = Object.values(row) as SqlValue[];
-            const insertSql = `INSERT OR REPLACE INTO ${table} (${columns.join(', ')}) VALUES (${placeholders});`;
-            try {
-              restoredDb.run(insertSql, values);
-            } catch (e) {
-              console.warn(`Error inserting row into ${table}:`, e);
-            }
+        const { directExecutor: restoredExecutor, runInTx } = createLocalSqlJsExecutor(restoredDb);
+        restoredDb.run('PRAGMA foreign_keys = OFF;');
+        let insertedCounts: Record<string, number> = {};
+        await runInTx(async (tx) => {
+          insertedCounts = await insertAllowlistedTablesInTx(tx, payload.tables);
+          if (
+            isLegacyPreV3Backup &&
+            legacyHrPolicy === 'preserve_existing' &&
+            preservedHrSnapshot &&
+            hasAnyRowsInSnapshot(preservedHrSnapshot)
+          ) {
+            const mergeRes = await mergePreservedHrSnapshotInTx(tx, preservedHrSnapshot);
+            preservedHrTables = mergeRes.mergedCount > 0;
+            preservedHrRecordCount = mergeRes.mergedCount;
+          }
+        });
+        restoredDb.run('PRAGMA foreign_keys = ON;');
+
+        // Verify inserted row counts match expectation
+        for (const [tbl, expectedCnt] of Object.entries(insertedCounts)) {
+          const actualRow = await restoredExecutor.queryOne<{ cnt: number }>(
+            `SELECT COUNT(*) AS cnt FROM "${tbl}"`
+          );
+          const actualCnt = Number(actualRow?.cnt ?? -1);
+          if (actualCnt !== expectedCnt) {
+            throw new Error(
+              `عدم تطابق عدد السجلات المستعادة في الجدول "${tbl}": المتوقع ${expectedCnt} والفعلي ${actualCnt}.`
+            );
           }
         }
-        restoredDb.run('PRAGMA foreign_keys = ON;');
       } else {
         throw new Error('محتوى النسخة الاحتياطية فارغ أو تالف');
       }
 
       const integrity = restoredDb.exec('PRAGMA integrity_check;');
       if (!integrity.length || integrity[0].values[0][0] !== 'ok') {
-        restoredDb.close();
         throw new Error('فحص سلامة قاعدة البيانات بعد الاستعادة لم ينجح');
       }
 
-      await runMigrationsOnDatabase(restoredDb);
+      const { directExecutor: restoredExecutor } = createLocalSqlJsExecutor(restoredDb);
+      await assertForeignKeyIntegrity(restoredExecutor, 'restore json');
 
+      const finalizedDb = restoredDb;
+      restoredDb = null;
       if (sqlDatabase) {
         sqlDatabase.close();
       }
-      sqlDatabase = restoredDb;
+      sqlDatabase = finalizedDb;
       lastOpfsSectionSignatures.clear();
       lastAppFolderSectionSignatures.clear();
       lastServerSectionSignatures.clear();
       lastNativeSectionSignatures.clear();
-      await enqueuePersist(restoredDb.export(), { awaitAllMirrors: true });
+      await enqueuePersist(finalizedDb.export(), { awaitAllMirrors: true });
       if (typeof window !== 'undefined') {
         window.dispatchEvent(
           new CustomEvent('al-edara-db-synced', {
@@ -3391,10 +3461,22 @@ export async function restoreCompleteBackup(
 
       return {
         success: true,
-        message: 'تم استعادة جميع البيانات بنجاح تام وحفظها بشكل دائم.',
+        message: preservedHrTables
+          ? `تم استعادة جميع البيانات بنجاح مع الحفاظ على بيانات الأقسام والرواتب الحالية (${preservedHrRecordCount} سجل).`
+          : 'تم استعادة جميع البيانات بنجاح تام وحفظها بشكل دائم.',
         recordCount: payload.recordCount || 0,
+        preservedHrTables,
+        preservedHrRecordCount,
+        isLegacyPreV3Backup,
       };
     } catch (e: any) {
+      if (restoredDb) {
+        try {
+          restoredDb.close();
+        } catch {
+          // ignore close error
+        }
+      }
       console.error('Restore JSON error:', e);
       throw new Error(e.message || 'فشل استعادة النسخة الاحتياطية');
     }

@@ -2359,6 +2359,11 @@ export const ExamsGradesView: React.FC<ExamsGradesViewProps> = ({ teacher }) => 
                   <div className="relative w-full sm:w-64">
                     <Search className="w-4 h-4 absolute right-3 top-2.5 text-slate-400 pointer-events-none" />
                     <input
+                      inputMode="search"
+                      autoComplete="off"
+                      autoCorrect="on"
+                      autoCapitalize="none"
+                      spellCheck={true}
                       type="text"
                       value={studentSearchQuery}
                       onChange={(e) => setStudentSearchQuery(e.target.value)}
@@ -2590,6 +2595,11 @@ export const ExamsGradesView: React.FC<ExamsGradesViewProps> = ({ teacher }) => 
                       اسم الامتحان:
                     </label>
                     <input
+                      inputMode="text"
+                      autoComplete="on"
+                      autoCorrect="on"
+                      autoCapitalize="sentences"
+                      spellCheck={true}
                       type="text"
                       required
                       value={formName}
@@ -3298,6 +3308,11 @@ export const ExamsGradesView: React.FC<ExamsGradesViewProps> = ({ teacher }) => 
                   </label>
                   <div className="flex items-center gap-2">
                     <input
+                      inputMode="text"
+                      autoComplete="on"
+                      autoCorrect="on"
+                      autoCapitalize="sentences"
+                      spellCheck={true}
                       type="text"
                       value={customNoteDraft}
                       onChange={(e) => setCustomNoteDraft(e.target.value)}

@@ -123,9 +123,30 @@ function splitTopLevelSqlStatements(sql: string): string[] {
 
 function assertNoRawTransactionControlSql(sql: string): void {
   const statements = splitTopLevelSqlStatements(sql);
+  let insideTriggerBody = false;
+
   for (const rawStmt of statements) {
     const cleaned = stripLeadingSqlCommentsAndWhitespace(rawStmt);
-    if (cleaned.length > 0 && FORBIDDEN_RAW_TX_REGEX.test(cleaned)) {
+    if (cleaned.length === 0) continue;
+
+    if (insideTriggerBody) {
+      // Allow inner trigger statements and closing END;
+      if (/^END\b/i.test(cleaned)) {
+        insideTriggerBody = false;
+      }
+      continue;
+    }
+
+    if (/^CREATE\s+(?:TEMP(?:ORARY)?\s+)?TRIGGER\b/i.test(cleaned)) {
+      // If the trigger body opened a BEGIN block that did not close before the first ';',
+      // stay inside the trigger body until the matching END;.
+      if (/\bBEGIN\b/i.test(cleaned) && !/\bEND\s*$/i.test(cleaned)) {
+        insideTriggerBody = true;
+      }
+      continue;
+    }
+
+    if (FORBIDDEN_RAW_TX_REGEX.test(cleaned)) {
       throw new Error(
         'Raw SQL transaction control statements (BEGIN/COMMIT/ROLLBACK/SAVEPOINT) are not allowed. Use dbTransaction(...) instead.'
       );

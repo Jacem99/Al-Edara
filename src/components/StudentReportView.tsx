@@ -935,6 +935,11 @@ export const StudentReportView: React.FC<StudentReportViewProps> = ({
           </label>
           <div className="flex gap-2">
             <input
+              inputMode="search"
+              autoComplete="off"
+              autoCorrect="on"
+              autoCapitalize="none"
+              spellCheck={true}
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}

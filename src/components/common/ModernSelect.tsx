@@ -114,7 +114,7 @@ export const ModernSelect: React.FC<ModernSelectProps> = ({
         aria-label={ariaLabel || title}
         className={`w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-xs font-bold text-slate-900 dark:text-white flex items-center justify-between gap-2 hover:border-teal-500 dark:hover:border-teal-500 disabled:opacity-50 disabled:cursor-not-allowed transition text-right ${triggerClassName}`}
       >
-        <span className="truncate">
+        <span className="min-w-0 flex-1 whitespace-normal break-words leading-snug">
           {selectedOption ? selectedOption.label : placeholder}
         </span>
         <ChevronDown className="w-4 h-4 shrink-0 text-slate-400" />
@@ -139,11 +139,11 @@ export const ModernSelect: React.FC<ModernSelectProps> = ({
             {/* Header with Prominent Close Button */}
             <div className="shrink-0 px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3">
               <div className="min-w-0">
-                <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white truncate">
+                <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white break-words leading-snug">
                   {title}
                 </h3>
                 {selectedOption && (
-                  <p className="text-[11px] text-teal-700 dark:text-teal-400 font-bold truncate mt-0.5">
+                  <p className="text-[11px] text-teal-700 dark:text-teal-400 font-bold break-words leading-snug mt-0.5">
                     المحدد حالياً: {selectedOption.label}
                   </p>
                 )}
@@ -171,6 +171,11 @@ export const ModernSelect: React.FC<ModernSelectProps> = ({
                   <Search className="w-4 h-4 absolute right-3 top-3 text-slate-400 pointer-events-none" />
                   <input
                     type="text"
+                    inputMode="search"
+                    autoComplete="off"
+                    autoCorrect="on"
+                    autoCapitalize="none"
+                    spellCheck={true}
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
                     placeholder="ابحث داخل القائمة..."
@@ -213,10 +218,10 @@ export const ModernSelect: React.FC<ModernSelectProps> = ({
                                 : 'bg-slate-50/70 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700/80 text-slate-800 dark:text-slate-200 hover:border-teal-400 dark:hover:border-teal-600'
                             }`}
                           >
-                            <div className="min-w-0">
-                              <div className="truncate">{opt.label}</div>
+                            <div className="min-w-0 flex-1">
+                              <div className="whitespace-normal break-words leading-snug">{opt.label}</div>
                               {opt.sublabel && (
-                                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400 whitespace-normal break-words leading-snug mt-0.5">
                                   {opt.sublabel}
                                 </div>
                               )}
@@ -263,10 +268,10 @@ export const ModernSelect: React.FC<ModernSelectProps> = ({
                                   : 'bg-slate-50/70 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700/80 text-slate-800 dark:text-slate-200 hover:border-teal-400 dark:hover:border-teal-600'
                               }`}
                             >
-                              <div className="min-w-0">
-                                <div className="truncate">{opt.label}</div>
+                              <div className="min-w-0 flex-1">
+                                <div className="whitespace-normal break-words leading-snug">{opt.label}</div>
                                 {opt.sublabel && (
-                                  <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                                  <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400 whitespace-normal break-words leading-snug mt-0.5">
                                     {opt.sublabel}
                                   </div>
                                 )}

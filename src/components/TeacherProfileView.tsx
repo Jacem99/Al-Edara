@@ -29,7 +29,9 @@ export const TeacherProfileView: React.FC<TeacherProfileViewProps> = ({
   const [teacherName, setTeacherName] = useState(teacher.teacher_name || '');
   const [phone, setPhone] = useState(teacher.phone || '');
   const [subjectName, setSubjectName] = useState(teacher.subject_name || '');
-  const [appPassword, setAppPassword] = useState(teacher.app_password || '');
+  const hasAdminPassword = Boolean(teacher.app_password && teacher.app_password.trim() !== '');
+  const [appPassword, setAppPassword] = useState('');
+  const [removeAppPassword, setRemoveAppPassword] = useState(false);
   const [invoiceFooter, setInvoiceFooter] = useState(teacher.invoice_footer || '');
   const [currencySymbol, setCurrencySymbol] = useState(teacher.currency_symbol || 'ج.م');
 
@@ -50,11 +52,17 @@ export const TeacherProfileView: React.FC<TeacherProfileViewProps> = ({
 
     try {
       setIsSaving(true);
+      const nextAppPassword = removeAppPassword
+        ? ''
+        : appPassword.trim() !== ''
+          ? appPassword.trim()
+          : undefined;
+
       await updateTeacherSettings({
         teacher_name: teacherName.trim(),
         phone: phone.trim(),
         subject_name: subjectName.trim(),
-        app_password: appPassword.trim() || '',
+        ...(nextAppPassword !== undefined ? { app_password: nextAppPassword } : {}),
         invoice_footer: invoiceFooter.trim(),
         currency_symbol: currencySymbol.trim() || 'ج.م',
       });
@@ -63,6 +71,8 @@ export const TeacherProfileView: React.FC<TeacherProfileViewProps> = ({
         await syncTeacherPhoneToAllCenters(teacherName.trim(), phone.trim());
       }
 
+      setAppPassword('');
+      setRemoveAppPassword(false);
       sound.playSuccessSound();
       setSaveSuccess(true);
       setTimeout(() => setSaveSuccess(false), 3000);
@@ -137,6 +147,11 @@ export const TeacherProfileView: React.FC<TeacherProfileViewProps> = ({
                 اسم المستر / المعلم الثلاثي *
               </label>
               <input
+                inputMode="text"
+                autoComplete="name"
+                autoCorrect="on"
+                autoCapitalize="words"
+                spellCheck={true}
                 type="text"
                 required
                 value={teacherName}
@@ -151,6 +166,11 @@ export const TeacherProfileView: React.FC<TeacherProfileViewProps> = ({
                 رقم هاتف المستر والواتساب المعتمد للإرسال *
               </label>
               <input
+                inputMode="tel"
+                autoComplete="tel"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
                 type="tel"
                 required
                 dir="ltr"
@@ -169,6 +189,11 @@ export const TeacherProfileView: React.FC<TeacherProfileViewProps> = ({
                 المادة الدراسية الأساسية *
               </label>
               <input
+                inputMode="text"
+                autoComplete="on"
+                autoCorrect="on"
+                autoCapitalize="sentences"
+                spellCheck={true}
                 type="text"
                 required
                 value={subjectName}
@@ -183,6 +208,11 @@ export const TeacherProfileView: React.FC<TeacherProfileViewProps> = ({
                 رمز العملة
               </label>
               <input
+                inputMode="text"
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
                 type="text"
                 value={currencySymbol}
                 onChange={(e) => setCurrencySymbol(e.target.value)}
@@ -225,12 +255,38 @@ export const TeacherProfileView: React.FC<TeacherProfileViewProps> = ({
                 كلمة مرور دخول الأدمن (المستر) - اختياري
               </label>
               <input
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
                 type="password"
+                disabled={removeAppPassword}
                 value={appPassword}
-                onChange={(e) => setAppPassword(e.target.value)}
-                placeholder="اتركها فارغة للدخول كأدمن بدون باسورد"
-                className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-sm focus:ring-2 focus:ring-teal-500 outline-none"
+                onChange={(e) => {
+                  setAppPassword(e.target.value);
+                  if (removeAppPassword && e.target.value) setRemoveAppPassword(false);
+                }}
+                placeholder={
+                  hasAdminPassword
+                    ? 'مفعّلة حاليًا — اتركها فارغة للإبقاء عليها'
+                    : 'اتركها فارغة للدخول كأدمن بدون باسورد'
+                }
+                className="w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-sm focus:ring-2 focus:ring-teal-500 outline-none disabled:opacity-50"
               />
+              {hasAdminPassword && (
+                <label className="inline-flex items-center gap-2 text-[11px] font-bold text-red-600 dark:text-red-400 cursor-pointer mt-1.5">
+                  <input
+                    type="checkbox"
+                    checked={removeAppPassword}
+                    onChange={(e) => {
+                      setRemoveAppPassword(e.target.checked);
+                      if (e.target.checked) setAppPassword('');
+                    }}
+                    className="w-3.5 h-3.5 accent-red-600 rounded"
+                  />
+                  <span>إزالة كلمة مرور الأدمن الحالية</span>
+                </label>
+              )}
               <span className="text-[11px] text-slate-400 mt-1 block">
                 في حال كتابة كلمة مرور، سيطلبها التطبيق عند اختيار الدخول بحساب الأدمن (المستر).
               </span>
@@ -241,6 +297,11 @@ export const TeacherProfileView: React.FC<TeacherProfileViewProps> = ({
                 تذييل الفواتير وإيصالات السداد المطبوعة
               </label>
               <input
+                inputMode="text"
+                autoComplete="on"
+                autoCorrect="on"
+                autoCapitalize="sentences"
+                spellCheck={true}
                 type="text"
                 value={invoiceFooter}
                 onChange={(e) => setInvoiceFooter(e.target.value)}

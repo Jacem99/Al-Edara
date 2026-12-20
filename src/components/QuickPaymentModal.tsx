@@ -556,6 +556,11 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
                 <div className="relative">
                   <Search className="w-4 h-4 absolute right-3.5 top-3 text-slate-400 pointer-events-none" />
                   <input
+                    inputMode="search"
+                    autoComplete="off"
+                    autoCorrect="on"
+                    autoCapitalize="none"
+                    spellCheck={true}
                     type="text"
                     autoFocus
                     value={studentSearch}
@@ -885,6 +890,11 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
                     البيان / الفترة المرتبطة: *
                   </label>
                   <input
+                    inputMode="text"
+                    autoComplete="on"
+                    autoCorrect="on"
+                    autoCapitalize="sentences"
+                    spellCheck={true}
                     type="text"
                     required
                     value={associatedPeriod}
@@ -901,6 +911,11 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
                   ملاحظات إضافية
                 </label>
                 <input
+                  inputMode="text"
+                  autoComplete="on"
+                  autoCorrect="on"
+                  autoCapitalize="sentences"
+                  spellCheck={true}
                   type="text"
                   value={notes}
                   onChange={(e) => setNotes(e.target.value)}

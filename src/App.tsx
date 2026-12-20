@@ -42,7 +42,7 @@ import { WhatsAppCenterView } from './components/WhatsAppCenterView';
 import { ScheduleView } from './components/ScheduleView';
 import { BackupSettingsView } from './components/BackupSettingsView';
 import { TeacherProfileView } from './components/TeacherProfileView';
-import { StaffTeamView } from './components/StaffTeamView';
+import { HrDepartmentsModuleView } from './components/hr/HrDepartmentsModuleView';
 import { FilesArchiveView } from './components/FilesArchiveView';
 import { SoundSettingsView } from './components/SoundSettingsView';
 import { StorageLocationView } from './components/StorageLocationView';
@@ -72,7 +72,7 @@ const ORDERED_TABS = [
   'centers',
   'schedule',
   'teacher-profile',
-  'staff-team',
+  'hr-departments',
   'files',
   'sounds',
   'storage-location',
@@ -715,9 +715,10 @@ export default function App() {
                 />
               )}
 
-              {currentTabAllowed && currentTab === 'staff-team' && teacher && (
-                <StaffTeamView
+              {currentTabAllowed && currentTab === 'hr-departments' && teacher && (
+                <HrDepartmentsModuleView
                   teacher={teacher}
+                  activeSession={activeSession}
                   onSettingsUpdated={handleSettingsUpdated}
                 />
               )}

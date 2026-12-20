@@ -33,6 +33,20 @@ import {
   type NativeMigrationMarker,
 } from '../services/nativeStorage';
 import { applyStructuredMigrations } from './migrations';
+import {
+  VERIFIED_COUNT_TABLES_LIST,
+  type RestoreLegacyHrPolicy,
+} from './schemaConstants';
+import {
+  assertForeignKeyIntegrity,
+  captureHrTablesSnapshot,
+  hasAnyRowsInSnapshot,
+  insertAllowlistedTablesInTx,
+  isLegacyPreV3BinarySchema,
+  isLegacyPreV3JsonTables,
+  mergePreservedHrSnapshotInTx,
+  type HrTablesSnapshot,
+} from './backupHelpers';
 import type {
   AdapterWriteOptions,
   DatabaseAdapter,
@@ -55,22 +69,7 @@ const LEGACY_IDB_KEY_MAIN = 'main_sqlite_binary';
 const LEGACY_IDB_KEY_AUTOBACKUP = 'pre_restore_safety_backup';
 
 const CORE_REQUIRED_TABLES = ['teachers_settings', 'students'] as const;
-const VERIFIED_COUNT_TABLES = [
-  'teachers_settings',
-  'staff_team',
-  'subjects',
-  'educational_centers',
-  'educational_groups',
-  'whatsapp_group_links',
-  'students',
-  'attendance_records',
-  'payments',
-  'exams',
-  'exam_grades',
-  'custom_message_templates',
-  'whatsapp_logs',
-  'backup_history',
-] as const;
+const VERIFIED_COUNT_TABLES = VERIFIED_COUNT_TABLES_LIST;
 
 export interface LegacyIndexedDbDiscoveryResult {
   hasIndexedDbData: boolean;
@@ -894,10 +893,26 @@ export class NativeSqliteAdapter implements DatabaseAdapter {
     return { directExecutor, runInTx };
   }
 
+  async captureActiveHrSnapshot(): Promise<HrTablesSnapshot> {
+    const db = this.requireDb();
+    const { directExecutor } = this.buildConnectionRunner(db);
+    return captureHrTablesSnapshot(directExecutor);
+  }
+
   private async validateAndPrepareRestoreBytesInStaging(
     candidateBytes: Uint8Array,
-    contextLabel: string
-  ): Promise<{ validatedBytes: Uint8Array; expectedCounts: Record<string, number> }> {
+    contextLabel: string,
+    options?: {
+      preservedHrSnapshot?: HrTablesSnapshot;
+      legacyHrPolicy?: RestoreLegacyHrPolicy;
+    }
+  ): Promise<{
+    validatedBytes: Uint8Array;
+    expectedCounts: Record<string, number>;
+    isLegacyPreV3Backup: boolean;
+    preservedHrTables: boolean;
+    preservedHrRecordCount: number;
+  }> {
     if (!isValidSqliteHeaderBytes(candidateBytes)) {
       throw new Error('الملف المحدد للاستعادة ليس ملف قاعدة بيانات SQLite صالح.');
     }
@@ -916,8 +931,45 @@ export class NativeSqliteAdapter implements DatabaseAdapter {
       await this.verifySchemaAndReadCounts(verifyConn, contextLabel);
 
       const { directExecutor, runInTx } = this.buildConnectionRunner(verifyConn);
+
+      // Detect pre-v3 schema BEFORE applying Migration v3
+      const preTablesRows = await directExecutor.query<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+      );
+      const preTablesSet = new Set(preTablesRows.map((r) => String(r.name)));
+      const appliedVersionsSet = new Set<number>();
+      if (preTablesSet.has('schema_migrations')) {
+        const versionRows = await directExecutor.query<{ version: number }>(
+          'SELECT version FROM schema_migrations;'
+        );
+        for (const vr of versionRows) {
+          const v = Number(vr.version);
+          if (Number.isFinite(v) && v > 0) appliedVersionsSet.add(v);
+        }
+      }
+      const isLegacyPreV3Backup = isLegacyPreV3BinarySchema(preTablesSet, appliedVersionsSet);
+
       await applyStructuredMigrations(runInTx, directExecutor);
+
+      let preservedHrTables = false;
+      let preservedHrRecordCount = 0;
+      const legacyHrPolicy = options?.legacyHrPolicy ?? 'preserve_existing';
+      if (
+        isLegacyPreV3Backup &&
+        legacyHrPolicy === 'preserve_existing' &&
+        options?.preservedHrSnapshot &&
+        hasAnyRowsInSnapshot(options.preservedHrSnapshot)
+      ) {
+        const mergeRes = await runInTx((tx) =>
+          mergePreservedHrSnapshotInTx(tx, options.preservedHrSnapshot!)
+        );
+        preservedHrTables = mergeRes.mergedCount > 0;
+        preservedHrRecordCount = mergeRes.mergedCount;
+      }
+
+      await verifyConn.query('PRAGMA foreign_keys = ON;', []);
       await this.verifyIntegrityCheck(verifyConn, `${contextLabel} (post-migration)`);
+      await assertForeignKeyIntegrity(directExecutor, `${contextLabel} (post-migration)`);
       const expectedCounts = await this.verifySchemaAndReadCounts(
         verifyConn,
         `${contextLabel} (post-migration)`
@@ -926,7 +978,13 @@ export class NativeSqliteAdapter implements DatabaseAdapter {
         verifyConn,
         `_restore_verified_${Date.now()}.db`
       );
-      return { validatedBytes, expectedCounts };
+      return {
+        validatedBytes,
+        expectedCounts,
+        isLegacyPreV3Backup,
+        preservedHrTables,
+        preservedHrRecordCount,
+      };
     } finally {
       await this.safeCloseNamedConnection(NATIVE_SQLITE_RESTORE_VERIFY_DB_NAME, verifyConn);
       await this.safeDeleteNamedDatabase(NATIVE_SQLITE_RESTORE_VERIFY_DB_NAME);
@@ -939,18 +997,32 @@ export class NativeSqliteAdapter implements DatabaseAdapter {
     options?: {
       savePreRestoreBackup?: boolean;
       contextLabel?: string;
+      preservedHrSnapshot?: HrTablesSnapshot;
+      legacyHrPolicy?: RestoreLegacyHrPolicy;
     }
-  ): Promise<{ studentCount: number; verifiedCounts: Record<string, number> }> {
+  ): Promise<{
+    studentCount: number;
+    verifiedCounts: Record<string, number>;
+    isLegacyPreV3Backup: boolean;
+    preservedHrTables: boolean;
+    preservedHrRecordCount: number;
+  }> {
     await this.waitForIdleWrites();
     if (await this.isInTransaction()) {
       throw new Error('لا يمكن استبدال قاعدة البيانات أثناء وجود معاملة نشطة.');
     }
 
     const contextLabel = options?.contextLabel || 'ملف الاستعادة';
-    const { validatedBytes, expectedCounts } = await this.validateAndPrepareRestoreBytesInStaging(
-      candidateBytes,
-      contextLabel
-    );
+    const {
+      validatedBytes,
+      expectedCounts,
+      isLegacyPreV3Backup,
+      preservedHrTables,
+      preservedHrRecordCount,
+    } = await this.validateAndPrepareRestoreBytesInStaging(candidateBytes, contextLabel, {
+      preservedHrSnapshot: options?.preservedHrSnapshot,
+      legacyHrPolicy: options?.legacyHrPolicy,
+    });
 
     let previousBytesSnapshot: Uint8Array | null = null;
     if (this.opened && this.db) {
@@ -981,6 +1053,8 @@ export class NativeSqliteAdapter implements DatabaseAdapter {
       const nextConn = await this.openOrRetrieveNamedConnection(this.dbName);
       await this.configureAndVerifyPragmas(nextConn);
       await this.verifyIntegrityCheck(nextConn, `${this.dbName} (${contextLabel})`);
+      const { directExecutor } = this.buildConnectionRunner(nextConn);
+      await assertForeignKeyIntegrity(directExecutor, `${this.dbName} (${contextLabel})`);
       return nextConn;
     };
 
@@ -1013,6 +1087,9 @@ export class NativeSqliteAdapter implements DatabaseAdapter {
       return {
         studentCount: actualCounts.students ?? 0,
         verifiedCounts: actualCounts,
+        isLegacyPreV3Backup,
+        preservedHrTables,
+        preservedHrRecordCount,
       };
     } catch (replaceErr) {
       // Automatic atomic rollback to previous snapshot if target activation failed
@@ -1032,10 +1109,26 @@ export class NativeSqliteAdapter implements DatabaseAdapter {
   }
 
   async atomicRestoreFromTablesSnapshot(
-    tables: Record<string, any[]>
-  ): Promise<{ studentCount: number; verifiedCounts: Record<string, number> }> {
+    tables: Record<string, any[]>,
+    options?: {
+      schemaVersion?: unknown;
+      preservedHrSnapshot?: HrTablesSnapshot;
+      legacyHrPolicy?: RestoreLegacyHrPolicy;
+    }
+  ): Promise<{
+    studentCount: number;
+    verifiedCounts: Record<string, number>;
+    isLegacyPreV3Backup: boolean;
+    preservedHrTables: boolean;
+    preservedHrRecordCount: number;
+  }> {
     let buildConn: ISQLiteDBConnection | null = null;
     let builtBytes: Uint8Array;
+    const isLegacyPreV3Backup = isLegacyPreV3JsonTables(tables, options?.schemaVersion);
+    const legacyHrPolicy = options?.legacyHrPolicy ?? 'preserve_existing';
+    let preservedHrTables = false;
+    let preservedHrRecordCount = 0;
+
     try {
       await this.safeDeleteNamedDatabase(NATIVE_SQLITE_RESTORE_VERIFY_DB_NAME);
       buildConn = await this.openOrRetrieveNamedConnection(NATIVE_SQLITE_RESTORE_VERIFY_DB_NAME);
@@ -1043,31 +1136,25 @@ export class NativeSqliteAdapter implements DatabaseAdapter {
       await applyStructuredMigrations(runInTx, directExecutor);
 
       await buildConn.query('PRAGMA foreign_keys = OFF;', []);
+      let insertedCounts: Record<string, number> = {};
       await runInTx(async (tx) => {
-        for (const [table, rows] of Object.entries(tables)) {
-          if (!Array.isArray(rows) || rows.length === 0) continue;
-          const safeTable = table.replace(/[^a-zA-Z0-9_]/g, '');
-          if (!safeTable) continue;
-          const batch: SqlStatementBatchItem[] = [];
-          for (const row of rows) {
-            if (!row || typeof row !== 'object') continue;
-            const columns = Object.keys(row).map((c) => c.replace(/[^a-zA-Z0-9_]/g, '')).filter(Boolean);
-            if (columns.length === 0) continue;
-            const placeholders = columns.map(() => '?').join(', ');
-            const values = columns.map((c) => row[c] as SqlParam);
-            batch.push({
-              sql: `INSERT OR REPLACE INTO "${safeTable}" (${columns.map((c) => `"${c}"`).join(', ')}) VALUES (${placeholders});`,
-              params: values,
-            });
-          }
-          if (batch.length > 0) {
-            await tx.executeBatch(batch);
-          }
+        insertedCounts = await insertAllowlistedTablesInTx(tx, tables);
+        if (
+          isLegacyPreV3Backup &&
+          legacyHrPolicy === 'preserve_existing' &&
+          options?.preservedHrSnapshot &&
+          hasAnyRowsInSnapshot(options.preservedHrSnapshot)
+        ) {
+          const mergeRes = await mergePreservedHrSnapshotInTx(tx, options.preservedHrSnapshot);
+          preservedHrTables = mergeRes.mergedCount > 0;
+          preservedHrRecordCount = mergeRes.mergedCount;
         }
       });
       await buildConn.query('PRAGMA foreign_keys = ON;', []);
       await this.verifyIntegrityCheck(buildConn, 'JSON tables snapshot');
-      await this.verifySchemaAndReadCounts(buildConn, 'JSON tables snapshot');
+      await assertForeignKeyIntegrity(directExecutor, 'JSON tables snapshot');
+      const actualBuildCounts = await this.verifySchemaAndReadCounts(buildConn, 'JSON tables snapshot');
+      await this.verifyTargetCountsMatch(insertedCounts, actualBuildCounts, 'JSON tables snapshot');
       builtBytes = await this.exportSnapshotFromConnection(
         buildConn,
         `_restore_tables_${Date.now()}.db`
@@ -1077,10 +1164,17 @@ export class NativeSqliteAdapter implements DatabaseAdapter {
       await this.safeDeleteNamedDatabase(NATIVE_SQLITE_RESTORE_VERIFY_DB_NAME);
     }
 
-    return this.atomicReplaceNativeDatabase(builtBytes, {
+    const replaceRes = await this.atomicReplaceNativeDatabase(builtBytes, {
       savePreRestoreBackup: true,
       contextLabel: 'نسخة JSON الاحتياطية',
     });
+
+    return {
+      ...replaceRes,
+      isLegacyPreV3Backup,
+      preservedHrTables,
+      preservedHrRecordCount,
+    };
   }
 
   async query<T = Record<string, any>>(sql: string, params: SqlParam[] = []): Promise<T[]> {

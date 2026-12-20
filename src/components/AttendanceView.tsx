@@ -73,6 +73,7 @@ import { CameraBarcodeScannerModal } from './common/CameraBarcodeScannerModal';
 import { WhatsAppBulkDispatcherModal, DispatchQueueItem } from './common/WhatsAppBulkDispatcherModal';
 import { sound } from '../services/soundService';
 import { getTemplateOrDefault } from '../constants/messageTemplates';
+import { canShowWordRecitation } from '../constants/subjects';
 import { ModernSelect } from './common/ModernSelect';
 import {
   ExportMonthSelectionModal,
@@ -527,6 +528,10 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
     choiceLabel: string
   ) => {
     const { student, record } = item;
+    if (!canShowWordRecitation(activeGroupObj?.subject, student.group_subject)) {
+      setRecitationModalItem(null);
+      return;
+    }
     const isCrossGroup = student.group_id !== activeGroupId;
     let baseNotes = record?.teacher_notes || '';
     if (!baseNotes && isCrossGroup) {
@@ -1939,15 +1944,17 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
                   <span>⚠️ شكوى</span>
                 </button>
 
-                <button
-                  type="button"
-                  onClick={() => setRecitationModalItem(item)}
-                  className="flex items-center gap-1 px-2.5 py-1.5 text-[11px] sm:text-xs font-bold rounded-xl whitespace-nowrap bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs transition active:scale-95"
-                  title="تسجيل حالة تسميع الكلمات ضمن ملاحظات الحضور"
-                >
-                  <BookOpen className="w-3.5 h-3.5" />
-                  <span>تسميع الكلمات</span>
-                </button>
+                {canShowWordRecitation(activeGroupObj?.subject, student.group_subject) && (
+                  <button
+                    type="button"
+                    onClick={() => setRecitationModalItem(item)}
+                    className="flex items-center gap-1 px-2.5 py-1.5 text-[11px] sm:text-xs font-bold rounded-xl whitespace-nowrap bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs transition active:scale-95"
+                    title="تسجيل حالة تسميع الكلمات ضمن ملاحظات الحضور"
+                  >
+                    <BookOpen className="w-3.5 h-3.5" />
+                    <span>تسميع الكلمات</span>
+                  </button>
+                )}
               </div>
             </div>
           )}
@@ -2166,6 +2173,11 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
             <div className="relative">
               <input
                 type="text"
+                inputMode="search"
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
                 value={codeScanInput}
                 onChange={(e) => setCodeScanInput(e.target.value)}
                 placeholder="بحث بكود الطالب او اسمه أو رقم ولي الأمر"
@@ -2334,6 +2346,11 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       <div className="relative">
         <Search className="w-4 h-4 absolute right-3.5 top-3 text-slate-400" />
         <input
+          inputMode="search"
+          autoComplete="off"
+          autoCorrect="on"
+          autoCapitalize="none"
+          spellCheck={true}
           type="text"
           value={searchQuery}
           onFocus={() => {
@@ -2635,7 +2652,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
                             {st.full_name}
                           </span>
                         </div>
-                        <div className="text-[11px] text-slate-500 truncate">
+                        <div className="text-[11px] text-slate-500 break-words leading-snug">
                           مجموعته الأساسية: {st.group_name}
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-extrabold">
@@ -2745,6 +2762,11 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
                 تعديل وقت الحضور الدقيق (HH:mm:ss):
               </label>
               <input
+                inputMode="text"
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
                 type="text"
                 value={customTime}
                 onChange={(e) => setCustomTime(e.target.value)}
@@ -2785,6 +2807,11 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
                 ملاحظات المدرس خلال الحصة:
               </label>
               <textarea
+                inputMode="text"
+                autoComplete="on"
+                autoCorrect="on"
+                autoCapitalize="sentences"
+                spellCheck={true}
                 rows={2}
                 value={teacherNotes}
                 onChange={(e) => setTeacherNotes(e.target.value)}
@@ -2821,7 +2848,8 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       )}
 
       {/* Modal: Word Recitation (تسميع الكلمات) Selection Menu */}
-      {recitationModalItem && (
+      {recitationModalItem &&
+        canShowWordRecitation(activeGroupObj?.subject, recitationModalItem.student.group_subject) && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
           onClick={() => setRecitationModalItem(null)}
@@ -2939,6 +2967,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
           onClose={() => setIsCameraScannerOpen(false)}
           groupId={activeGroupId}
           groupName={activeGroupObj?.name || 'المجموعة الحالية'}
+          groupSubject={activeGroupObj?.subject}
           centerId={activeCenterId}
           centerName={centers.find((c) => c.id === activeCenterId)?.name}
           lessonDate={lessonDate}

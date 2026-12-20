@@ -1602,6 +1602,11 @@ export const PaymentsInvoicesView: React.FC<PaymentsInvoicesViewProps> = ({ teac
         <div className="sm:col-span-5 relative">
           <Search className="w-4 h-4 absolute right-3.5 top-3 text-slate-400" />
           <input
+            inputMode="search"
+            autoComplete="off"
+            autoCorrect="on"
+            autoCapitalize="none"
+            spellCheck={true}
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
@@ -2146,6 +2151,11 @@ export const PaymentsInvoicesView: React.FC<PaymentsInvoicesViewProps> = ({ teac
                   البيان / الفترة المرتبطة: *
                 </label>
                 <input
+                  inputMode="text"
+                  autoComplete="on"
+                  autoCorrect="on"
+                  autoCapitalize="sentences"
+                  spellCheck={true}
                   type="text"
                   required
                   value={editAssociatedPeriod}
@@ -2160,6 +2170,11 @@ export const PaymentsInvoicesView: React.FC<PaymentsInvoicesViewProps> = ({ teac
                   ملاحظات الإيصال:
                 </label>
                 <input
+                  inputMode="text"
+                  autoComplete="on"
+                  autoCorrect="on"
+                  autoCapitalize="sentences"
+                  spellCheck={true}
                   type="text"
                   value={editNotes}
                   onChange={(e) => setEditNotes(e.target.value)}

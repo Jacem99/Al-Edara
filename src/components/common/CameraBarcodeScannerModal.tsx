@@ -32,12 +32,57 @@ import { isCapacitorNativeApp } from '../../services/nativeStorage';
 import { openNativeAppSettings } from '../../services/nativeExternalLauncher';
 import { NumericInput } from './NumericInput';
 import { ModernSelect } from './ModernSelect';
+import { canShowWordRecitation } from '../../constants/subjects';
+
+const FRONT_CAMERA_KEYWORDS = ['front', 'user', 'selfie', 'facetime', 'أمامية', 'امامية', 'سيلفي'];
+const REAR_CAMERA_KEYWORDS = ['back', 'rear', 'environment', 'خلفية', 'خلفيه'];
+
+function isFrontCameraLabel(label?: string | null): boolean {
+  if (!label) return false;
+  const lower = label.toLowerCase();
+  if (REAR_CAMERA_KEYWORDS.some((kw) => lower.includes(kw))) return false;
+  return FRONT_CAMERA_KEYWORDS.some((kw) => lower.includes(kw));
+}
+
+function detectIsFrontCamera(
+  activeScanner?: Html5Qrcode | null,
+  availableCameras?: { id: string; label: string }[],
+  fallbackCameraId?: string
+): boolean {
+  try {
+    const settings = activeScanner?.getRunningTrackSettings?.();
+    if (settings?.facingMode === 'user') return true;
+    if (settings?.facingMode === 'environment') return false;
+
+    const deviceId = settings?.deviceId || fallbackCameraId || '';
+    if (deviceId && availableCameras?.length) {
+      const matched = availableCameras.find((cam) => cam.id === deviceId);
+      if (matched) return isFrontCameraLabel(matched.label);
+    }
+  } catch {
+    // Default safely to non-mirrored if camera metadata cannot be read
+  }
+
+  try {
+    const videoEl = document.querySelector(
+      '#reader-camera-barcode-stream video'
+    ) as HTMLVideoElement | null;
+    const stream = videoEl?.srcObject as MediaStream | null;
+    const trackLabel = stream?.getVideoTracks?.()[0]?.label;
+    if (trackLabel) return isFrontCameraLabel(trackLabel);
+  } catch {
+    // Ignore track inspection failures
+  }
+
+  return false;
+}
 
 interface CameraBarcodeScannerModalProps {
   isOpen: boolean;
   onClose: () => void;
   groupId: number;
   groupName: string;
+  groupSubject?: string;
   centerId: number;
   centerName?: string;
   lessonDate: string;
@@ -60,6 +105,7 @@ export const CameraBarcodeScannerModal: React.FC<CameraBarcodeScannerModalProps>
   onClose,
   groupId,
   groupName,
+  groupSubject,
   centerId,
   centerName,
   lessonDate,
@@ -68,6 +114,7 @@ export const CameraBarcodeScannerModal: React.FC<CameraBarcodeScannerModalProps>
   onAttendanceUpdated,
 }) => {
   const [cameraActive, setCameraActive] = useState(false);
+  const [isFrontCamera, setIsFrontCamera] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [isPermissionDenied, setIsPermissionDenied] = useState(false);
   const [cameras, setCameras] = useState<{ id: string; label: string }[]>([]);
@@ -140,6 +187,7 @@ export const CameraBarcodeScannerModal: React.FC<CameraBarcodeScannerModalProps>
     }
     if (isMountedRef.current) {
       setCameraActive(false);
+      setIsFrontCamera(false);
     }
   };
 
@@ -169,6 +217,7 @@ export const CameraBarcodeScannerModal: React.FC<CameraBarcodeScannerModalProps>
 
       if (activeDeviceId && videoInputs.some((d) => d.id === activeDeviceId)) {
         setSelectedCameraId(activeDeviceId);
+        setIsFrontCamera(detectIsFrontCamera(activeScanner, videoInputs, activeDeviceId));
       } else {
         const backCam = videoInputs.find((d) => {
           const lbl = d.label.toLowerCase();
@@ -179,7 +228,9 @@ export const CameraBarcodeScannerModal: React.FC<CameraBarcodeScannerModalProps>
             lbl.includes('خلفية')
           );
         });
-        setSelectedCameraId(backCam ? backCam.id : videoInputs[0].id);
+        const pickedId = backCam ? backCam.id : videoInputs[0].id;
+        setSelectedCameraId(pickedId);
+        setIsFrontCamera(detectIsFrontCamera(activeScanner, videoInputs, pickedId));
       }
     } catch {
       // Ignore enumerateDevices errors
@@ -414,6 +465,13 @@ export const CameraBarcodeScannerModal: React.FC<CameraBarcodeScannerModalProps>
         }
 
         setCameraActive(true);
+        setIsFrontCamera(
+          detectIsFrontCamera(
+            qrScanner,
+            cameras,
+            typeof cameraIdOrFacing === 'string' ? cameraIdOrFacing : undefined
+          )
+        );
         setCameraError(null);
         setIsPermissionDenied(false);
 
@@ -626,6 +684,19 @@ export const CameraBarcodeScannerModal: React.FC<CameraBarcodeScannerModalProps>
 
       if (matchedStudent) {
         const isMakeupOtherGroup = matchedStudent.group_id !== groupId;
+        const allowRecitationNote = canShowWordRecitation(
+          groupSubject,
+          matchedStudent.group_subject
+        );
+        const teacherNotesParts: string[] = [];
+        if (isMakeupOtherGroup) {
+          teacherNotesParts.push(
+            `حضور تعويض من مجموعة: ${matchedStudent.group_name || 'مجموعة أخرى'}`
+          );
+        }
+        if (allowRecitationNote) {
+          teacherNotesParts.push('لم يكن هناك تسميع للحصة');
+        }
         try {
           await recordSingleAttendance({
             student_id: matchedStudent.id,
@@ -635,9 +706,7 @@ export const CameraBarcodeScannerModal: React.FC<CameraBarcodeScannerModalProps>
             status: 'present',
             attendance_time: currentTime,
             homework_status: 'completed',
-            teacher_notes: isMakeupOtherGroup
-              ? `حضور تعويض من مجموعة: ${matchedStudent.group_name || 'مجموعة أخرى'} | لم يكن هناك تسميع للحصة`
-              : 'لم يكن هناك تسميع للحصة',
+            teacher_notes: teacherNotesParts.join(' | '),
           });
 
           const progressMap = await getWeeklyProgressForStudents(
@@ -834,7 +903,9 @@ export const CameraBarcodeScannerModal: React.FC<CameraBarcodeScannerModalProps>
             {/* Target element for html5-qrcode */}
             <div
               id={READER_ELEMENT_ID}
-              className="w-full h-full [&_video]:!w-full [&_video]:!h-full [&_video]:object-cover"
+              className={`w-full h-full [&_video]:!w-full [&_video]:!h-full [&_video]:object-cover ${
+                isFrontCamera ? 'camera-preview-mirrored' : ''
+              }`}
             />
 
             {/* Glowing Laser Scanner Overlay */}

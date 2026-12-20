@@ -436,6 +436,11 @@ export const StudentQrModal: React.FC<StudentQrModalProps> = ({
 
             {selectedTarget === 'custom' && (
               <input
+                inputMode="tel"
+                autoComplete="tel"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
                 type="tel"
                 dir="ltr"
                 value={customPhone}

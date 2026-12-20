@@ -1152,6 +1152,11 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
         <div className="sm:col-span-2 relative">
           <Search className="w-4 h-4 absolute right-3.5 top-3 text-slate-400" />
           <input
+            inputMode="search"
+            autoComplete="off"
+            autoCorrect="on"
+            autoCapitalize="none"
+            spellCheck={true}
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
@@ -1671,6 +1676,11 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                   </span>
                 </label>
                 <input
+                  inputMode="text"
+                  autoComplete="name"
+                  autoCorrect="on"
+                  autoCapitalize="words"
+                  spellCheck={true}
                   type="text"
                   required
                   autoFocus
@@ -1914,6 +1924,11 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                     واتساب ولي الأمر (اختياري):
                   </label>
                   <input
+                    inputMode="tel"
+                    autoComplete="tel"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
                     type="tel"
                     value={formParentPhone}
                     onChange={(e) => setFormParentPhone(e.target.value)}
@@ -1927,6 +1942,11 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                     هاتف الطالب الشخصي (اختياري):
                   </label>
                   <input
+                    inputMode="tel"
+                    autoComplete="tel"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
                     type="tel"
                     value={formStudentPhone}
                     onChange={(e) => setFormStudentPhone(e.target.value)}
@@ -1943,6 +1963,11 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                   ملاحظات إضافية عن الطالب:
                 </label>
                 <textarea
+                  inputMode="text"
+                  autoComplete="on"
+                  autoCorrect="on"
+                  autoCapitalize="sentences"
+                  spellCheck={true}
                   rows={2}
                   value={formNotes}
                   onChange={(e) => setFormNotes(e.target.value)}

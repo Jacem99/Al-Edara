@@ -11,8 +11,14 @@ import {
   KeyRound,
   AlertCircle,
 } from 'lucide-react';
-import { StaffMember, TeacherSettings } from '../types';
-import { getStaffMembers } from '../services/dataService';
+import { TeacherSettings } from '../types';
+import type { StartupDepartmentGateEntry } from '../types/hr';
+import {
+  getStartupDepartmentGateEntries,
+  upgradeLegacyStaffPassword,
+} from '../services/hrService';
+import { updateTeacherSettings } from '../services/dataService';
+import { hasConfiguredPassword, verifyPassword } from '../services/passwordService';
 import { sound } from '../services/soundService';
 
 export interface ActiveDepartmentSession {
@@ -21,6 +27,7 @@ export interface ActiveDepartmentSession {
   memberName: string;
   permissions: string[] | null; // null => full admin access
   phone?: string;
+  staffTeamId?: number;
 }
 
 interface DepartmentGateModalProps {
@@ -41,6 +48,7 @@ type PendingAuthTarget =
       title: string;
       subtitle: string;
       expectedPassword: string;
+      staffTeamId?: number | null;
       session: ActiveDepartmentSession;
     };
 
@@ -48,7 +56,7 @@ export const DepartmentGateModal: React.FC<DepartmentGateModalProps> = ({
   teacher,
   onSelectSession,
 }) => {
-  const [staffList, setStaffList] = useState<StaffMember[]>([]);
+  const [entries, setEntries] = useState<StartupDepartmentGateEntry[]>([]);
   const [loading, setLoading] = useState(true);
 
   // Role-specific password challenge
@@ -56,22 +64,23 @@ export const DepartmentGateModal: React.FC<DepartmentGateModalProps> = ({
   const [enteredPassword, setEnteredPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [verifying, setVerifying] = useState(false);
 
   useEffect(() => {
     (async () => {
       try {
         setLoading(true);
-        const list = await getStaffMembers();
-        setStaffList(list);
+        const list = await getStartupDepartmentGateEntries();
+        setEntries(list);
       } catch (err) {
-        console.error('Failed to load staff departments for gate:', err);
+        console.error('Failed to load departments for gate:', err);
       } finally {
         setLoading(false);
       }
     })();
   }, []);
 
-  const adminHasPassword = Boolean(teacher.app_password && teacher.app_password.trim() !== '');
+  const adminHasPassword = hasConfiguredPassword(teacher.app_password);
 
   const handleChooseAdmin = () => {
     const session: ActiveDepartmentSession = {
@@ -99,23 +108,25 @@ export const DepartmentGateModal: React.FC<DepartmentGateModalProps> = ({
     onSelectSession(session);
   };
 
-  const handleChooseStaff = (member: StaffMember) => {
-    const perms = Array.isArray(member.permissions) ? member.permissions : [];
+  const handleChooseDepartment = (entry: StartupDepartmentGateEntry) => {
+    const perms = Array.isArray(entry.permissions) ? entry.permissions : [];
     const session: ActiveDepartmentSession = {
       isAdmin: false,
-      departmentName: member.department,
-      memberName: member.member_name,
+      departmentName: entry.departmentName,
+      memberName: entry.memberName || entry.departmentName,
       permissions: perms,
-      phone: member.phone,
+      phone: entry.phone,
+      staffTeamId: entry.staffTeamId ?? undefined,
     };
 
-    const staffPass = member.password?.trim() || '';
-    if (staffPass !== '') {
+    const deptPass = entry.password?.trim() || '';
+    if (deptPass !== '') {
       setPendingTarget({
         kind: 'staff',
-        title: `دخول قسم: ${member.department}`,
-        subtitle: 'يرجى إدخال كلمة المرور الخاصة بهذا القسم للمتابعة',
-        expectedPassword: staffPass,
+        title: `دخول قسم: ${entry.departmentName}`,
+        subtitle: 'يرجى إدخال كلمة المرور الموحدة الخاصة بهذا القسم للمتابعة',
+        expectedPassword: deptPass,
+        staffTeamId: entry.staffTeamId,
         session,
       });
       setEnteredPassword('');
@@ -127,24 +138,48 @@ export const DepartmentGateModal: React.FC<DepartmentGateModalProps> = ({
     onSelectSession(session);
   };
 
-  const handleVerifyPassword = (e: React.FormEvent) => {
+  const handleVerifyPassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!pendingTarget) return;
+    if (!pendingTarget || verifying) return;
 
-    if (!enteredPassword.trim()) {
+    const candidate = enteredPassword.trim();
+    if (!candidate) {
       setPasswordError('يرجى إدخال كلمة المرور أولاً.');
       return;
     }
 
-    if (enteredPassword.trim() === pendingTarget.expectedPassword) {
+    try {
+      setVerifying(true);
+      setPasswordError(null);
+      const { valid, needsRehash } = await verifyPassword(candidate, pendingTarget.expectedPassword);
+      if (!valid) {
+        setPasswordError('كلمة المرور غير صحيحة، يرجى التأكد والمحاولة مرة أخرى.');
+        return;
+      }
+
+      // Seamlessly upgrade legacy plaintext passwords to salted PBKDF2 hashes after successful sign-in.
+      if (needsRehash) {
+        try {
+          if (pendingTarget.kind === 'admin') {
+            await updateTeacherSettings({ app_password: candidate });
+          } else if (pendingTarget.staffTeamId) {
+            await upgradeLegacyStaffPassword(pendingTarget.staffTeamId, candidate);
+          }
+        } catch (upgradeErr) {
+          console.warn('Password hash upgrade deferred:', upgradeErr);
+        }
+      }
+
       sound.playSuccessSound();
       const verifiedSession = pendingTarget.session;
       setPendingTarget(null);
       setEnteredPassword('');
       setPasswordError(null);
       onSelectSession(verifiedSession);
-    } else {
-      setPasswordError('كلمة المرور غير صحيحة، يرجى التأكد والمحاولة مرة أخرى.');
+    } catch (err: any) {
+      setPasswordError(err?.message || 'تعذر التحقق من كلمة المرور.');
+    } finally {
+      setVerifying(false);
     }
   };
 
@@ -185,6 +220,10 @@ export const DepartmentGateModal: React.FC<DepartmentGateModalProps> = ({
               </label>
               <div className="relative">
                 <input
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
                   type={showPassword ? 'text' : 'password'}
                   autoFocus
                   dir="ltr"
@@ -217,14 +256,15 @@ export const DepartmentGateModal: React.FC<DepartmentGateModalProps> = ({
             <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
               <button
                 type="submit"
-                className={`flex-1 py-3 px-4 rounded-xl font-extrabold text-xs shadow-md transition active:scale-95 flex items-center justify-center gap-1.5 ${
+                disabled={verifying}
+                className={`flex-1 py-3 px-4 rounded-xl font-extrabold text-xs shadow-md transition active:scale-95 disabled:opacity-60 flex items-center justify-center gap-1.5 ${
                   isAdminTarget
                     ? 'bg-amber-400 hover:bg-amber-300 text-slate-950'
                     : 'bg-teal-600 hover:bg-teal-500 text-white'
                 }`}
               >
                 <Lock className="w-4 h-4" />
-                <span>تأكيد والدخول للبرنامج</span>
+                <span>{verifying ? 'جاري التحقق...' : 'تأكيد والدخول للبرنامج'}</span>
               </button>
 
               <button
@@ -262,7 +302,7 @@ export const DepartmentGateModal: React.FC<DepartmentGateModalProps> = ({
               أهلاً بك في نظام الإدارة — أنت تبع أي قسم؟
             </h1>
             <p className="text-xs sm:text-sm text-slate-400 mt-1">
-              يرجى اختيار القسم أو فريق العمل التابع له وإدخال كلمة المرور الخاصة به لفتح الصلاحيات المتاحة
+              يرجى اختيار القسم التابع له وإدخال كلمة المرور الخاصة به لفتح الصلاحيات المتاحة
             </p>
           </div>
         </div>
@@ -302,11 +342,11 @@ export const DepartmentGateModal: React.FC<DepartmentGateModalProps> = ({
           </button>
         </div>
 
-        {/* Registered Staff Departments */}
+        {/* Registered Departments */}
         <div className="space-y-3">
           <div className="flex items-center justify-between">
             <span className="text-xs font-bold text-slate-400">
-              الأقسام وفرق العمل المسجلة ({staffList.length}):
+              الأقسام المسجلة ({entries.length}):
             </span>
           </div>
 
@@ -314,31 +354,47 @@ export const DepartmentGateModal: React.FC<DepartmentGateModalProps> = ({
             <div className="py-8 text-center text-xs text-slate-400">
               جاري تحميل الأقسام المسجلة...
             </div>
-          ) : staffList.length === 0 ? (
+          ) : entries.length === 0 ? (
             <div className="p-4 rounded-2xl bg-slate-800/60 border border-slate-700/60 text-xs text-slate-300 leading-relaxed">
-              لا توجد فرق عمل مسجلة بعد. يمكن للأدمن الدخول أولاً ثم إضافة الأقسام وتحديد صلاحيات وباسورد كل قسم من صفحة{' '}
-              <strong className="text-teal-300">"فريق العمل والصلاحيات"</strong> في قائمة الخدمات.
+              لا توجد أقسام مسجلة بعد. يمكن للأدمن الدخول أولاً ثم إضافة الأقسام وتحديد مواعيد العمل وكلمة المرور والصلاحيات من قسم{' '}
+              <strong className="text-teal-300">"إدارة الأقسام والموظفين"</strong>.
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-h-80 overflow-y-auto pr-0.5">
-              {staffList.map((member) => {
-                const hasPass = Boolean(member.password && member.password.trim() !== '');
+              {entries.map((entry) => {
+                const hasPass = Boolean(entry.password && entry.password.trim() !== '');
                 return (
                   <button
-                    key={member.id}
+                    key={entry.key}
                     type="button"
-                    onClick={() => handleChooseStaff(member)}
+                    onClick={() => handleChooseDepartment(entry)}
                     className="p-4 rounded-2xl bg-slate-800/80 hover:bg-slate-800 border border-slate-700 hover:border-teal-500 text-right transition flex items-center justify-between gap-3 group"
                   >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <span className="text-sm sm:text-base font-extrabold text-white truncate">
-                        {member.department}
-                      </span>
-                      {hasPass && (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-950/80 text-emerald-300 border border-emerald-700/60 shrink-0">
-                          <Lock className="w-2.5 h-2.5" />
-                          <span>محمي</span>
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="text-sm sm:text-base font-extrabold text-white truncate">
+                          {entry.departmentName}
                         </span>
+                        {hasPass ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-950/80 text-emerald-300 border border-emerald-700/60 shrink-0">
+                            <Lock className="w-2.5 h-2.5" />
+                            <span>محمي</span>
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-slate-900 text-slate-400 border border-slate-700 shrink-0">
+                            <Unlock className="w-2.5 h-2.5" />
+                            <span>مفتوح</span>
+                          </span>
+                        )}
+                      </div>
+                      {entry.kind === 'department' ? (
+                        <div className="text-[11px] text-slate-400 tabular-nums">
+                          {entry.activeEmployeeCount} موظف نشط
+                        </div>
+                      ) : (
+                        <div className="text-[11px] text-amber-300/80 truncate">
+                          حساب سابق: {entry.memberName}
+                        </div>
                       )}
                     </div>
                     <ChevronLeft className="w-4 h-4 text-slate-400 group-hover:text-teal-300 group-hover:-translate-x-0.5 transition shrink-0" />

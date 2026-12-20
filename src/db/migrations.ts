@@ -15,7 +15,7 @@ import type {
   TransactionRunner,
 } from './types';
 
-export const CURRENT_SCHEMA_VERSION = 2;
+export const CURRENT_SCHEMA_VERSION = 4;
 
 const BASELINE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS teachers_settings (
@@ -364,6 +364,357 @@ async function getTableColumns(tx: TransactionRunner, tableName: string): Promis
   return new Set(rows.map((r) => String(r.name)));
 }
 
+const MIGRATION_V3_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS departments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL COLLATE NOCASE UNIQUE CHECK (length(trim(name)) > 0),
+  description TEXT,
+  staff_team_id INTEGER REFERENCES staff_team(id) ON DELETE SET NULL,
+  work_days TEXT NOT NULL DEFAULT '["الأحد","الاثنين","الثلاثاء","الأربعاء","الخميس"]',
+  start_time TEXT NOT NULL DEFAULT '09:00' CHECK (start_time GLOB '[0-2][0-9]:[0-5][0-9]'),
+  end_time TEXT NOT NULL DEFAULT '17:00' CHECK (end_time GLOB '[0-2][0-9]:[0-5][0-9]'),
+  grace_minutes INTEGER NOT NULL DEFAULT 0 CHECK (grace_minutes >= 0 AND grace_minutes <= 240),
+  lateness_method TEXT NOT NULL DEFAULT 'from_start' CHECK (lateness_method IN ('after_grace', 'from_start')),
+  default_monthly_salary REAL CHECK (default_monthly_salary IS NULL OR default_monthly_salary >= 0),
+  deduction_policy_json TEXT NOT NULL DEFAULT '{}',
+  is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS staff_employees (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  full_name TEXT NOT NULL CHECK (length(trim(full_name)) > 0),
+  phone TEXT,
+  role_title TEXT,
+  notes TEXT,
+  staff_team_id INTEGER REFERENCES staff_team(id) ON DELETE SET NULL,
+  is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS department_memberships (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  employee_id INTEGER NOT NULL REFERENCES staff_employees(id) ON DELETE RESTRICT,
+  department_id INTEGER NOT NULL REFERENCES departments(id) ON DELETE RESTRICT,
+  joined_at TEXT NOT NULL CHECK (joined_at GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]'),
+  ended_at TEXT CHECK (ended_at IS NULL OR (ended_at GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND ended_at >= joined_at)),
+  membership_status TEXT NOT NULL DEFAULT 'active' CHECK (membership_status IN ('active', 'transferred', 'inactive', 'terminated')),
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+  UNIQUE(id, employee_id, department_id)
+);
+
+CREATE TABLE IF NOT EXISTS employee_salary_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  employee_id INTEGER NOT NULL REFERENCES staff_employees(id) ON DELETE RESTRICT,
+  department_id INTEGER NOT NULL REFERENCES departments(id) ON DELETE RESTRICT,
+  monthly_salary REAL NOT NULL CHECK (monthly_salary >= 0),
+  salary_source TEXT NOT NULL DEFAULT 'custom' CHECK (salary_source IN ('department_default', 'custom')),
+  effective_from TEXT NOT NULL CHECK (effective_from GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]'),
+  effective_to TEXT CHECK (effective_to IS NULL OR (effective_to GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND effective_to >= effective_from)),
+  change_reason TEXT,
+  created_by TEXT,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS employee_attendance_records (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  department_id INTEGER NOT NULL REFERENCES departments(id) ON DELETE RESTRICT,
+  employee_id INTEGER NOT NULL REFERENCES staff_employees(id) ON DELETE RESTRICT,
+  membership_id INTEGER NOT NULL,
+  work_date TEXT NOT NULL CHECK (work_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]'),
+  attendance_status TEXT NOT NULL CHECK (attendance_status IN ('present', 'absent', 'leave', 'holiday', 'late')),
+  expected_start_time TEXT NOT NULL CHECK (expected_start_time GLOB '[0-2][0-9]:[0-5][0-9]'),
+  expected_end_time TEXT NOT NULL CHECK (expected_end_time GLOB '[0-2][0-9]:[0-5][0-9]'),
+  grace_minutes_snapshot INTEGER NOT NULL DEFAULT 0 CHECK (grace_minutes_snapshot >= 0 AND grace_minutes_snapshot <= 240),
+  lateness_method_snapshot TEXT NOT NULL DEFAULT 'from_start' CHECK (lateness_method_snapshot IN ('after_grace', 'from_start')),
+  check_in_at TEXT,
+  check_out_at TEXT,
+  late_minutes INTEGER NOT NULL DEFAULT 0 CHECK (late_minutes >= 0),
+  notes TEXT,
+  recorded_by TEXT,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+  UNIQUE(department_id, employee_id, work_date),
+  FOREIGN KEY (membership_id, employee_id, department_id)
+    REFERENCES department_memberships(id, employee_id, department_id) ON DELETE RESTRICT,
+  CHECK (
+    (attendance_status IN ('absent', 'leave', 'holiday') AND late_minutes = 0)
+    OR (attendance_status = 'present' AND (check_in_at IS NOT NULL OR late_minutes = 0))
+    OR (attendance_status = 'late' AND check_in_at IS NOT NULL AND late_minutes > 0)
+  )
+);
+
+CREATE TABLE IF NOT EXISTS employee_attendance_audit_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  attendance_record_id INTEGER NOT NULL REFERENCES employee_attendance_records(id) ON DELETE RESTRICT,
+  action_type TEXT NOT NULL CHECK (action_type IN ('create', 'update', 'correction', 'delete')),
+  old_values_json TEXT,
+  new_values_json TEXT NOT NULL,
+  reason TEXT,
+  actor_user_id TEXT,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS employee_payroll_records (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  employee_id INTEGER NOT NULL REFERENCES staff_employees(id) ON DELETE RESTRICT,
+  department_id INTEGER NOT NULL REFERENCES departments(id) ON DELETE RESTRICT,
+  payroll_month TEXT NOT NULL CHECK (payroll_month GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]'),
+  salary_history_id INTEGER REFERENCES employee_salary_history(id) ON DELETE RESTRICT,
+  base_salary REAL NOT NULL CHECK (base_salary >= 0),
+  attendance_summary_json TEXT NOT NULL DEFAULT '{}',
+  deduction_policy_snapshot_json TEXT NOT NULL DEFAULT '{}',
+  total_deductions REAL NOT NULL DEFAULT 0 CHECK (total_deductions >= 0),
+  total_additions REAL NOT NULL DEFAULT 0 CHECK (total_additions >= 0),
+  net_salary REAL NOT NULL CHECK (net_salary >= 0),
+  currency TEXT NOT NULL DEFAULT 'ج.م',
+  payroll_status TEXT NOT NULL DEFAULT 'draft' CHECK (payroll_status IN ('draft', 'approved', 'paid')),
+  calculated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+  approved_by TEXT,
+  approved_at TEXT,
+  paid_by TEXT,
+  paid_at TEXT,
+  notes TEXT,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+  UNIQUE(employee_id, department_id, payroll_month),
+  CHECK (payroll_status != 'approved' OR (approved_by IS NOT NULL AND length(trim(approved_by)) > 0 AND approved_at IS NOT NULL)),
+  CHECK (payroll_status != 'paid' OR (paid_by IS NOT NULL AND length(trim(paid_by)) > 0 AND paid_at IS NOT NULL))
+);
+
+CREATE TABLE IF NOT EXISTS employee_payroll_adjustments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  payroll_record_id INTEGER NOT NULL REFERENCES employee_payroll_records(id) ON DELETE RESTRICT,
+  adjustment_type TEXT NOT NULL CHECK (adjustment_type IN ('addition', 'deduction')),
+  amount REAL NOT NULL CHECK (amount >= 0),
+  reason TEXT NOT NULL CHECK (length(trim(reason)) > 0),
+  created_by TEXT NOT NULL CHECK (length(trim(created_by)) > 0),
+  approved_by TEXT,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_departments_staff_team ON departments(staff_team_id);
+CREATE INDEX IF NOT EXISTS idx_departments_active ON departments(is_active);
+CREATE INDEX IF NOT EXISTS idx_staff_employees_staff_team ON staff_employees(staff_team_id);
+CREATE INDEX IF NOT EXISTS idx_staff_employees_active ON staff_employees(is_active);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_dept_memberships_active_unique ON department_memberships(employee_id, department_id) WHERE membership_status = 'active';
+CREATE INDEX IF NOT EXISTS idx_dept_memberships_employee ON department_memberships(employee_id);
+CREATE INDEX IF NOT EXISTS idx_dept_memberships_department ON department_memberships(department_id);
+CREATE INDEX IF NOT EXISTS idx_dept_memberships_dates ON department_memberships(joined_at, ended_at);
+CREATE INDEX IF NOT EXISTS idx_salary_history_emp_dept_dates ON employee_salary_history(employee_id, department_id, effective_from, effective_to);
+CREATE INDEX IF NOT EXISTS idx_emp_attendance_dept_date ON employee_attendance_records(department_id, work_date);
+CREATE INDEX IF NOT EXISTS idx_emp_attendance_emp_date ON employee_attendance_records(employee_id, work_date);
+CREATE INDEX IF NOT EXISTS idx_emp_attendance_membership ON employee_attendance_records(membership_id);
+CREATE INDEX IF NOT EXISTS idx_emp_att_audit_record ON employee_attendance_audit_logs(attendance_record_id);
+CREATE INDEX IF NOT EXISTS idx_emp_att_audit_created ON employee_attendance_audit_logs(created_at);
+CREATE INDEX IF NOT EXISTS idx_payroll_dept_month ON employee_payroll_records(department_id, payroll_month);
+CREATE INDEX IF NOT EXISTS idx_payroll_emp_month ON employee_payroll_records(employee_id, payroll_month);
+CREATE INDEX IF NOT EXISTS idx_payroll_status ON employee_payroll_records(payroll_status);
+CREATE INDEX IF NOT EXISTS idx_payroll_adj_record ON employee_payroll_adjustments(payroll_record_id);
+`;
+
+// Each trigger is executed as a single tx.run() statement so @capacitor-community/sqlite
+// never mis-splits semicolons inside BEGIN ... END blocks.
+const MIGRATION_V3_TRIGGERS: readonly string[] = [
+  `CREATE TRIGGER IF NOT EXISTS trg_salary_history_no_overlap_insert
+   BEFORE INSERT ON employee_salary_history
+   WHEN EXISTS (
+     SELECT 1 FROM employee_salary_history s
+     WHERE s.employee_id = NEW.employee_id
+       AND s.department_id = NEW.department_id
+       AND NEW.effective_from <= COALESCE(s.effective_to, '9999-12-31')
+       AND COALESCE(NEW.effective_to, '9999-12-31') >= s.effective_from
+   )
+   BEGIN
+     SELECT RAISE(ABORT, 'Overlapping employee salary history period is not allowed');
+   END`,
+
+  `CREATE TRIGGER IF NOT EXISTS trg_salary_history_immutable_fields
+   BEFORE UPDATE ON employee_salary_history
+   WHEN NEW.employee_id != OLD.employee_id
+     OR NEW.department_id != OLD.department_id
+     OR NEW.monthly_salary != OLD.monthly_salary
+     OR NEW.salary_source != OLD.salary_source
+     OR NEW.effective_from != OLD.effective_from
+   BEGIN
+     SELECT RAISE(ABORT, 'Salary history values are immutable; insert a new effective row instead');
+   END`,
+
+  `CREATE TRIGGER IF NOT EXISTS trg_salary_history_no_overlap_update
+   BEFORE UPDATE OF effective_to ON employee_salary_history
+   WHEN EXISTS (
+     SELECT 1 FROM employee_salary_history s
+     WHERE s.id != OLD.id
+       AND s.employee_id = NEW.employee_id
+       AND s.department_id = NEW.department_id
+       AND NEW.effective_from <= COALESCE(s.effective_to, '9999-12-31')
+       AND COALESCE(NEW.effective_to, '9999-12-31') >= s.effective_from
+   )
+   BEGIN
+     SELECT RAISE(ABORT, 'Overlapping employee salary history period is not allowed');
+   END`,
+
+  `CREATE TRIGGER IF NOT EXISTS trg_salary_history_no_delete
+   BEFORE DELETE ON employee_salary_history
+   BEGIN
+     SELECT RAISE(ABORT, 'Salary history records cannot be deleted');
+   END`,
+
+  `CREATE TRIGGER IF NOT EXISTS trg_emp_attendance_membership_dates_insert
+   BEFORE INSERT ON employee_attendance_records
+   WHEN NOT EXISTS (
+     SELECT 1 FROM department_memberships m
+     WHERE m.id = NEW.membership_id
+       AND m.employee_id = NEW.employee_id
+       AND m.department_id = NEW.department_id
+       AND NEW.work_date >= m.joined_at
+       AND (m.ended_at IS NULL OR NEW.work_date <= m.ended_at)
+   )
+   BEGIN
+     SELECT RAISE(ABORT, 'Attendance work_date is outside the linked department membership validity range');
+   END`,
+
+  `CREATE TRIGGER IF NOT EXISTS trg_emp_attendance_membership_dates_update
+   BEFORE UPDATE ON employee_attendance_records
+   WHEN NOT EXISTS (
+     SELECT 1 FROM department_memberships m
+     WHERE m.id = NEW.membership_id
+       AND m.employee_id = NEW.employee_id
+       AND m.department_id = NEW.department_id
+       AND NEW.work_date >= m.joined_at
+       AND (m.ended_at IS NULL OR NEW.work_date <= m.ended_at)
+   )
+   BEGIN
+     SELECT RAISE(ABORT, 'Attendance work_date is outside the linked department membership validity range');
+   END`,
+
+  `CREATE TRIGGER IF NOT EXISTS trg_emp_att_audit_no_update
+   BEFORE UPDATE ON employee_attendance_audit_logs
+   BEGIN
+     SELECT RAISE(ABORT, 'Employee attendance audit logs are immutable');
+   END`,
+
+  `CREATE TRIGGER IF NOT EXISTS trg_emp_att_audit_no_delete
+   BEFORE DELETE ON employee_attendance_audit_logs
+   BEGIN
+     SELECT RAISE(ABORT, 'Employee attendance audit logs cannot be deleted');
+   END`,
+
+  `CREATE TRIGGER IF NOT EXISTS trg_payroll_no_update_when_paid
+   BEFORE UPDATE ON employee_payroll_records
+   WHEN OLD.payroll_status = 'paid'
+   BEGIN
+     SELECT RAISE(ABORT, 'Paid payroll records are immutable; use employee_payroll_adjustments');
+   END`,
+
+  `CREATE TRIGGER IF NOT EXISTS trg_payroll_no_modify_when_approved
+   BEFORE UPDATE ON employee_payroll_records
+   WHEN OLD.payroll_status = 'approved'
+     AND (
+       NEW.payroll_status NOT IN ('approved', 'paid')
+       OR NEW.employee_id != OLD.employee_id
+       OR NEW.department_id != OLD.department_id
+       OR NEW.payroll_month != OLD.payroll_month
+       OR COALESCE(NEW.salary_history_id, -1) != COALESCE(OLD.salary_history_id, -1)
+       OR NEW.base_salary != OLD.base_salary
+       OR NEW.attendance_summary_json != OLD.attendance_summary_json
+       OR NEW.deduction_policy_snapshot_json != OLD.deduction_policy_snapshot_json
+       OR NEW.total_deductions != OLD.total_deductions
+       OR NEW.total_additions != OLD.total_additions
+       OR NEW.net_salary != OLD.net_salary
+       OR NEW.currency != OLD.currency
+     )
+   BEGIN
+     SELECT RAISE(ABORT, 'Approved payroll records cannot be modified directly; use employee_payroll_adjustments');
+   END`,
+
+  `CREATE TRIGGER IF NOT EXISTS trg_payroll_no_delete_finalized
+   BEFORE DELETE ON employee_payroll_records
+   WHEN OLD.payroll_status IN ('approved', 'paid')
+   BEGIN
+     SELECT RAISE(ABORT, 'Approved or paid payroll records cannot be deleted');
+   END`,
+
+  `CREATE TRIGGER IF NOT EXISTS trg_payroll_adj_no_update
+   BEFORE UPDATE ON employee_payroll_adjustments
+   BEGIN
+     SELECT RAISE(ABORT, 'Payroll adjustment records are immutable');
+   END`,
+
+  `CREATE TRIGGER IF NOT EXISTS trg_payroll_adj_no_delete
+   BEFORE DELETE ON employee_payroll_adjustments
+   BEGIN
+     SELECT RAISE(ABORT, 'Payroll adjustment records cannot be deleted');
+   END`,
+];
+
+const MIGRATION_V4_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS hr_holidays (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL CHECK (length(trim(title)) > 0),
+  start_date TEXT NOT NULL CHECK (start_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]'),
+  end_date TEXT NOT NULL CHECK (end_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND end_date >= start_date),
+  scope TEXT NOT NULL CHECK (scope IN ('all', 'department')),
+  department_id INTEGER REFERENCES departments(id) ON DELETE CASCADE,
+  notes TEXT,
+  created_by TEXT,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+  CHECK ((scope = 'all' AND department_id IS NULL) OR (scope = 'department' AND department_id IS NOT NULL))
+);
+
+CREATE TABLE IF NOT EXISTS hr_leave_records (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  employee_id INTEGER NOT NULL REFERENCES staff_employees(id) ON DELETE RESTRICT,
+  department_id INTEGER NOT NULL REFERENCES departments(id) ON DELETE RESTRICT,
+  start_date TEXT NOT NULL CHECK (start_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]'),
+  end_date TEXT NOT NULL CHECK (end_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND end_date >= start_date),
+  leave_type TEXT NOT NULL DEFAULT 'paid' CHECK (leave_type IN ('paid', 'unpaid', 'sick', 'annual', 'emergency')),
+  status TEXT NOT NULL DEFAULT 'approved' CHECK (status IN ('pending', 'approved', 'rejected')),
+  reason TEXT NOT NULL CHECK (length(trim(reason)) > 0),
+  decided_by TEXT,
+  decided_at TEXT,
+  created_by TEXT,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS hr_audit_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  entity_type TEXT NOT NULL CHECK (entity_type IN ('department', 'employee', 'membership', 'salary', 'leave', 'holiday', 'payroll', 'settings')),
+  entity_id INTEGER,
+  department_id INTEGER,
+  action_type TEXT NOT NULL CHECK (length(trim(action_type)) > 0),
+  old_values_json TEXT,
+  new_values_json TEXT NOT NULL,
+  reason TEXT,
+  actor_user_id TEXT NOT NULL CHECK (length(trim(actor_user_id)) > 0),
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_hr_holidays_dates ON hr_holidays(start_date, end_date);
+CREATE INDEX IF NOT EXISTS idx_hr_holidays_dept ON hr_holidays(department_id, scope);
+CREATE INDEX IF NOT EXISTS idx_hr_leave_emp_dates ON hr_leave_records(employee_id, start_date, end_date);
+CREATE INDEX IF NOT EXISTS idx_hr_leave_dept_status ON hr_leave_records(department_id, status);
+CREATE INDEX IF NOT EXISTS idx_hr_audit_entity ON hr_audit_logs(entity_type, entity_id);
+CREATE INDEX IF NOT EXISTS idx_hr_audit_dept ON hr_audit_logs(department_id, created_at);
+`;
+
+const MIGRATION_V4_TRIGGERS: readonly string[] = [
+  `CREATE TRIGGER IF NOT EXISTS trg_hr_audit_no_update
+   BEFORE UPDATE ON hr_audit_logs
+   BEGIN
+     SELECT RAISE(ABORT, 'HR audit logs are immutable');
+   END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_hr_audit_no_delete
+   BEFORE DELETE ON hr_audit_logs
+   BEGIN
+     SELECT RAISE(ABORT, 'HR audit logs cannot be deleted');
+   END`,
+];
+
 export const MIGRATIONS: readonly MigrationDefinition[] = [
   {
     version: 1,
@@ -392,6 +743,26 @@ export const MIGRATIONS: readonly MigrationDefinition[] = [
 
       await tx.executeScript(ENSURE_INDEXES_SQL);
       await ensureDefaultOperationalSettingsRow(tx);
+    },
+  },
+  {
+    version: 3,
+    name: 'department_attendance_and_payroll_schema',
+    async up(tx: TransactionRunner): Promise<void> {
+      await tx.executeScript(MIGRATION_V3_SCHEMA_SQL);
+      for (const triggerSql of MIGRATION_V3_TRIGGERS) {
+        await tx.run(triggerSql);
+      }
+    },
+  },
+  {
+    version: 4,
+    name: 'hr_holidays_leaves_and_audit_logs',
+    async up(tx: TransactionRunner): Promise<void> {
+      await tx.executeScript(MIGRATION_V4_SCHEMA_SQL);
+      for (const triggerSql of MIGRATION_V4_TRIGGERS) {
+        await tx.run(triggerSql);
+      }
     },
   },
 ];

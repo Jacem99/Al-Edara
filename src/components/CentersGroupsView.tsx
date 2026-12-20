@@ -54,6 +54,12 @@ import {
 import { prepareExportTarget, saveExportedFile } from '../services/exportFolderService';
 import { getTemplateOrDefault } from '../constants/messageTemplates';
 import { NumericInput } from './common/NumericInput';
+import {
+  SUBJECT_PRESET_OPTIONS,
+  OTHER_SUBJECT_OPTION,
+  findMatchingPresetSubject,
+  validateSubjectNameInput,
+} from '../constants/subjects';
 
 interface CentersGroupsViewProps {
   teacher: TeacherSettings;
@@ -135,9 +141,11 @@ export const CentersGroupsView: React.FC<CentersGroupsViewProps> = ({
   // Subject Modal state
   const [isSubjectModalOpen, setIsSubjectModalOpen] = useState(false);
   const [editingSubject, setEditingSubject] = useState<SubjectItem | null>(null);
+  const [subjectSelection, setSubjectSelection] = useState<string>(SUBJECT_PRESET_OPTIONS[0]);
   const [subjectName, setSubjectName] = useState('');
   const [subjectStage, setSubjectStage] = useState('الثانوية');
   const [subjectNotes, setSubjectNotes] = useState('');
+  const [subjectFormError, setSubjectFormError] = useState<string | null>(null);
   const [subjectToDelete, setSubjectToDelete] = useState<SubjectItem | null>(null);
 
   // Groups Summary (حصر المجموعات) Modal state
@@ -393,33 +401,39 @@ export const CentersGroupsView: React.FC<CentersGroupsViewProps> = ({
   // Save Subject
   const handleSaveSubject = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!subjectName.trim()) {
-      void showAppAlert('يرجى إدخال اسم المادة');
+    setSubjectFormError(null);
+    const candidateName =
+      subjectSelection === OTHER_SUBJECT_OPTION ? subjectName : subjectSelection;
+    const validation = validateSubjectNameInput(candidateName);
+    if (!validation.valid) {
+      setSubjectFormError(validation.error || 'يرجى إدخال اسم مادة صحيح');
       return;
     }
+    const finalName = validation.trimmed;
     try {
       if (editingSubject) {
         await updateSubject(editingSubject.id, {
-          name: subjectName.trim(),
+          name: finalName,
           stage: subjectStage,
           notes: subjectNotes.trim(),
         });
         sound.playSuccessSound();
-        notifySuccess(`تم تحديث المادة "${subjectName}" بنجاح`);
+        notifySuccess(`تم تحديث المادة "${finalName}" بنجاح`);
       } else {
         await createSubject({
-          name: subjectName.trim(),
+          name: finalName,
           stage: subjectStage,
           notes: subjectNotes.trim(),
         });
         sound.playAddSound();
-        notifySuccess(`تم تسجيل المادة "${subjectName}" بنجاح`);
+        notifySuccess(`تم تسجيل المادة "${finalName}" بنجاح`);
       }
       setIsSubjectModalOpen(false);
       setEditingSubject(null);
+      setSubjectFormError(null);
       loadData();
     } catch (err: any) {
-      void showAppAlert('خطأ أثناء حفظ المادة: ' + err.message);
+      setSubjectFormError('خطأ أثناء حفظ المادة: ' + err.message);
     }
   };
 
@@ -574,10 +588,10 @@ export const CentersGroupsView: React.FC<CentersGroupsViewProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white dark:bg-slate-900 p-5 rounded-3xl border border-slate-200 dark:border-slate-800 shadow-sm">
         <div>
           <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-white">
-            المراكز التعليمية والمجموعات
+            المراكز والمجموعات والمواد
           </h1>
           <p className="text-xs text-slate-500 mt-1">
-            إدارة السناتر، القاعات، المواعيد الأسبوعية، وأسعار الحصص والاشتراكات الشهرية
+            إدارة السناتر، القاعات، المجموعات والمواد الدراسية، المواعيد الأسبوعية، وأسعار الحصص والاشتراكات الشهرية
           </p>
         </div>
 
@@ -685,9 +699,11 @@ export const CentersGroupsView: React.FC<CentersGroupsViewProps> = ({
             <button
               onClick={() => {
                 setEditingSubject(null);
+                setSubjectSelection(SUBJECT_PRESET_OPTIONS[0]);
                 setSubjectName('');
                 setSubjectStage('الثانوية');
                 setSubjectNotes('');
+                setSubjectFormError(null);
                 setIsSubjectModalOpen(true);
               }}
               className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-sm active:scale-95 transition"
@@ -747,7 +763,7 @@ export const CentersGroupsView: React.FC<CentersGroupsViewProps> = ({
                         <span className="text-[11px] font-bold text-teal-700 dark:text-teal-400">
                           {g.center_name}
                         </span>
-                        <h3 className="text-base font-extrabold text-slate-900 dark:text-white mt-0.5">
+                        <h3 className="text-base font-extrabold text-slate-900 dark:text-white mt-0.5 break-words leading-snug">
                           {g.name}
                         </h3>
                         <p className="text-xs text-slate-500">
@@ -1025,9 +1041,11 @@ export const CentersGroupsView: React.FC<CentersGroupsViewProps> = ({
             <button
               onClick={() => {
                 setEditingSubject(null);
+                setSubjectSelection(SUBJECT_PRESET_OPTIONS[0]);
                 setSubjectName('');
                 setSubjectStage('الثانوية');
                 setSubjectNotes('');
+                setSubjectFormError(null);
                 setIsSubjectModalOpen(true);
               }}
               className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-sm active:scale-95 transition whitespace-nowrap"
@@ -1069,10 +1087,13 @@ export const CentersGroupsView: React.FC<CentersGroupsViewProps> = ({
                         <div className="flex items-center gap-1">
                           <button
                             onClick={() => {
+                              const matchedPreset = findMatchingPresetSubject(sub.name);
                               setEditingSubject(sub);
-                              setSubjectName(sub.name);
+                              setSubjectSelection(matchedPreset ?? OTHER_SUBJECT_OPTION);
+                              setSubjectName(matchedPreset ? '' : sub.name);
                               setSubjectStage(sub.stage || 'الثانوية');
                               setSubjectNotes(sub.notes || '');
+                              setSubjectFormError(null);
                               setIsSubjectModalOpen(true);
                             }}
                             className="p-1.5 text-slate-400 hover:text-indigo-600 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition"
@@ -1162,15 +1183,56 @@ export const CentersGroupsView: React.FC<CentersGroupsViewProps> = ({
                 <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
                   اسم المادة الدراسية *
                 </label>
-                <input
-                  type="text"
-                  required
-                  value={subjectName}
-                  onChange={(e) => setSubjectName(e.target.value)}
-                  placeholder="مثال: الرياضيات، الفيزياء، الكيمياء، اللغة الإنجليزية..."
-                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2.5 text-xs font-bold text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500 outline-none"
+                <ModernSelect
+                  title="اختيار اسم المادة الدراسية"
+                  value={subjectSelection}
+                  onChange={(val) => {
+                    setSubjectSelection(val);
+                    setSubjectFormError(null);
+                    if (val !== OTHER_SUBJECT_OPTION) {
+                      setSubjectName('');
+                    }
+                  }}
+                  triggerClassName="bg-white dark:bg-slate-800 py-2.5"
+                  options={[
+                    ...SUBJECT_PRESET_OPTIONS.map((preset) => ({
+                      value: preset,
+                      label: preset,
+                    })),
+                    { value: OTHER_SUBJECT_OPTION, label: OTHER_SUBJECT_OPTION },
+                  ]}
                 />
               </div>
+
+              {subjectSelection === OTHER_SUBJECT_OPTION && (
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    اكتب اسم المادة *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    inputMode="text"
+                    autoComplete="on"
+                    autoCorrect="on"
+                    autoCapitalize="sentences"
+                    spellCheck={true}
+                    value={subjectName}
+                    onChange={(e) => {
+                      setSubjectName(e.target.value);
+                      setSubjectFormError(null);
+                    }}
+                    placeholder="اكتب اسم المادة المخصصة..."
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2.5 text-xs font-bold text-slate-900 dark:text-white focus:ring-2 focus:ring-indigo-500 outline-none"
+                  />
+                </div>
+              )}
+
+              {subjectFormError && (
+                <div className="px-3 py-2 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 text-xs font-bold text-red-700 dark:text-red-300">
+                  {subjectFormError}
+                </div>
+              )}
 
               <div>
                 <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
@@ -1196,6 +1258,11 @@ export const CentersGroupsView: React.FC<CentersGroupsViewProps> = ({
                 </label>
                 <textarea
                   rows={2}
+                  inputMode="text"
+                  autoComplete="on"
+                  autoCorrect="on"
+                  autoCapitalize="sentences"
+                  spellCheck={true}
                   value={subjectNotes}
                   onChange={(e) => setSubjectNotes(e.target.value)}
                   placeholder="أي ملاحظات حول المنهج والمذكرات..."
@@ -1262,6 +1329,11 @@ export const CentersGroupsView: React.FC<CentersGroupsViewProps> = ({
                   اسم المركز / السنتر التعليمي *
                 </label>
                 <input
+                  inputMode="text"
+                  autoComplete="on"
+                  autoCorrect="on"
+                  autoCapitalize="sentences"
+                  spellCheck={true}
                   type="text"
                   required
                   value={centerName}
@@ -1276,6 +1348,11 @@ export const CentersGroupsView: React.FC<CentersGroupsViewProps> = ({
                   العنوان والموقع الجغرافي:
                 </label>
                 <input
+                  inputMode="text"
+                  autoComplete="on"
+                  autoCorrect="on"
+                  autoCapitalize="sentences"
+                  spellCheck={true}
                   type="text"
                   value={centerLocation}
                   onChange={(e) => setCenterLocation(e.target.value)}
@@ -1290,6 +1367,11 @@ export const CentersGroupsView: React.FC<CentersGroupsViewProps> = ({
                     اسم المعلم / المستر المسؤول *
                   </label>
                   <input
+                    inputMode="text"
+                    autoComplete="name"
+                    autoCorrect="on"
+                    autoCapitalize="words"
+                    spellCheck={true}
                     type="text"
                     required
                     value={centerTeacherName}
@@ -1303,6 +1385,11 @@ export const CentersGroupsView: React.FC<CentersGroupsViewProps> = ({
                     رقم هاتف المعلم والواتساب المعتمد *
                   </label>
                   <input
+                    inputMode="tel"
+                    autoComplete="tel"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
                     type="tel"
                     required
                     dir="ltr"
@@ -1323,6 +1410,11 @@ export const CentersGroupsView: React.FC<CentersGroupsViewProps> = ({
                   اسم المساعد / المشرف بالسنتر (اختياري):
                 </label>
                 <input
+                  inputMode="text"
+                  autoComplete="name"
+                  autoCorrect="on"
+                  autoCapitalize="words"
+                  spellCheck={true}
                   type="text"
                   value={centerAssistantName}
                   onChange={(e) => setCenterAssistantName(e.target.value)}
@@ -1336,6 +1428,11 @@ export const CentersGroupsView: React.FC<CentersGroupsViewProps> = ({
                   الملاحظات ومواصفات القاعة:
                 </label>
                 <textarea
+                  inputMode="text"
+                  autoComplete="on"
+                  autoCorrect="on"
+                  autoCapitalize="sentences"
+                  spellCheck={true}
                   rows={2}
                   value={centerNotes}
                   onChange={(e) => setCenterNotes(e.target.value)}
@@ -1415,14 +1512,19 @@ export const CentersGroupsView: React.FC<CentersGroupsViewProps> = ({
               onSubmit={handleSaveGroup}
               className="p-5 flex-1 overflow-y-auto overscroll-contain space-y-4 text-right"
             >
-              <div className="grid grid-cols-2 gap-3">
-                <div className="col-span-2 sm:col-span-1">
+              <div className="grid grid-cols-1 gap-3">
+                <div>
                   <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
                     اسم المجموعة: *
                   </label>
                   <input
                     type="text"
                     required
+                    inputMode="text"
+                    autoComplete="on"
+                    autoCorrect="on"
+                    autoCapitalize="sentences"
+                    spellCheck={true}
                     value={groupName}
                     onChange={(e) => setGroupName(e.target.value)}
                     placeholder="مثال: أوائل الثانوية (علمي)"
@@ -1430,7 +1532,7 @@ export const CentersGroupsView: React.FC<CentersGroupsViewProps> = ({
                   />
                 </div>
 
-                <div className="col-span-2 sm:col-span-1">
+                <div>
                   <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
                     المركز التابع له: *
                   </label>
@@ -1762,6 +1864,11 @@ export const CentersGroupsView: React.FC<CentersGroupsViewProps> = ({
                   ملاحظات المجموعة:
                 </label>
                 <textarea
+                  inputMode="text"
+                  autoComplete="on"
+                  autoCorrect="on"
+                  autoCapitalize="sentences"
+                  spellCheck={true}
                   rows={2}
                   value={groupNotes}
                   onChange={(e) => setGroupNotes(e.target.value)}

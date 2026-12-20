@@ -12,6 +12,7 @@ import {
   dbRun,
   dbTransaction,
 } from '../db/databaseClient';
+import { hashPassword } from './passwordService';
 import {
   TeacherSettings,
   SubjectItem,
@@ -119,7 +120,20 @@ export async function getTeacherSettings(): Promise<TeacherSettings> {
 
 export async function updateTeacherSettings(settings: Partial<TeacherSettings>): Promise<void> {
   const current = await getTeacherSettings();
-  const merged = { ...current, ...settings, updated_at: new Date().toISOString() };
+  let nextAppPassword: string | null;
+  if (settings.app_password === undefined) {
+    nextAppPassword = current.app_password || null;
+  } else if (settings.app_password === null || settings.app_password.trim() === '') {
+    nextAppPassword = null;
+  } else {
+    nextAppPassword = await hashPassword(settings.app_password);
+  }
+  const merged = {
+    ...current,
+    ...settings,
+    app_password: nextAppPassword ?? undefined,
+    updated_at: new Date().toISOString(),
+  };
 
   await dbRun(
     `UPDATE teachers_settings SET
@@ -156,7 +170,7 @@ export async function updateTeacherSettings(settings: Partial<TeacherSettings>):
       merged.teacher_name,
       merged.subject_name,
       merged.phone,
-      merged.app_password || null,
+      nextAppPassword,
       merged.invoice_footer,
       merged.whatsapp_attendance_template,
       merged.whatsapp_absence_template,
@@ -231,6 +245,7 @@ export async function createStaffMember(data: {
   is_active?: number;
 }): Promise<number> {
   const permsJson = JSON.stringify(data.permissions || []);
+  const hashedPassword = data.password?.trim() ? await hashPassword(data.password) : null;
   const res = await dbRun(
     `INSERT INTO staff_team (department, member_name, phone, password, permissions, notes, is_active, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'))`,
@@ -238,7 +253,7 @@ export async function createStaffMember(data: {
       data.department.trim(),
       data.member_name.trim(),
       data.phone.trim(),
-      data.password?.trim() || null,
+      hashedPassword,
       permsJson,
       data.notes?.trim() || null,
       data.is_active ?? 1,
@@ -261,13 +276,25 @@ export async function updateStaffMember(
   }
 ): Promise<void> {
   const permsJson = JSON.stringify(data.permissions || []);
+  let nextPassword: string | null;
+  if (data.password === undefined) {
+    const existing = await dbQueryOne<{ password: string | null }>(
+      'SELECT password FROM staff_team WHERE id = ?',
+      [id]
+    );
+    nextPassword = existing?.password ?? null;
+  } else if (data.password.trim() === '') {
+    nextPassword = null;
+  } else {
+    nextPassword = await hashPassword(data.password);
+  }
   await dbRun(
     `UPDATE staff_team SET department = ?, member_name = ?, phone = ?, password = ?, permissions = ?, notes = ? WHERE id = ?`,
     [
       data.department.trim(),
       data.member_name.trim(),
       data.phone.trim(),
-      data.password?.trim() || null,
+      nextPassword,
       permsJson,
       data.notes?.trim() || null,
       id,
@@ -742,10 +769,10 @@ export async function updateGroup(
       WHERE id = ?`,
       [
         group.center_id ?? null,
-        group.name?.trim() ?? null,
-        group.stage?.trim() ?? null,
-        group.grade?.trim() ?? null,
-        group.subject?.trim() ?? null,
+        group.name?.trim() || null,
+        group.stage?.trim() || null,
+        group.grade?.trim() || null,
+        group.subject?.trim() || null,
         daysJson,
         nextSchedulesJson,
         group.weekly_days_count ?? null,

@@ -25,16 +25,15 @@ export const Navbar: React.FC<NavbarProps> = ({
   const navItems = [
     { id: 'dashboard', label: 'الرئيسية' },
     { id: 'teacher-profile', label: 'بيانات المستر' },
-    { id: 'subjects', label: 'تسجيل المواد' },
     { id: 'attendance', label: 'تسجيل الحضور' },
     { id: 'students', label: 'شؤون الطلاب' },
     { id: 'exams', label: 'الامتحانات والدرجات' },
     { id: 'payments', label: 'الماليات والفواتير' },
     { id: 'report', label: 'تقرير الطالب الشامل' },
     { id: 'whatsapp', label: 'رسائل الواتساب' },
-    { id: 'centers', label: 'المراكز والمجموعات' },
+    { id: 'centers', label: 'المراكز والمجموعات والمواد' },
     { id: 'schedule', label: 'الجدول الأسبوعي' },
-    { id: 'staff-team', label: 'فريق العمل والصلاحيات' },
+    { id: 'hr-departments', label: 'الأقسام والموظفون' },
     { id: 'files', label: 'الملفات' },
     { id: 'sounds', label: 'الأصوات' },
     { id: 'storage-location', label: 'مكان التخزين' },
@@ -73,7 +72,8 @@ export const Navbar: React.FC<NavbarProps> = ({
               key={item.id}
               onClick={() => onSelectTab(item.id)}
               className={`px-2.5 py-1.5 rounded-lg whitespace-nowrap transition-colors shrink-0 ${
-                currentTab === item.id
+                currentTab === item.id ||
+                (item.id === 'centers' && currentTab === 'subjects')
                   ? 'bg-teal-50 text-teal-800 dark:bg-teal-950/70 dark:text-teal-300 font-bold'
                   : 'hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800'
               }`}
@@ -89,7 +89,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           <button
             type="button"
             onClick={onSwitchDepartment}
-            title="تبديل القسم أو فريق العمل الحالي"
+            title="تبديل القسم الحالي"
             className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold bg-teal-50 hover:bg-teal-100 text-teal-800 dark:bg-teal-950/70 dark:hover:bg-teal-900/70 dark:text-teal-300 border border-teal-200/70 dark:border-teal-800/70 whitespace-nowrap transition active:scale-95"
           >
             <ArrowLeftRight className="w-3.5 h-3.5 shrink-0" />

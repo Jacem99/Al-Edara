@@ -1344,6 +1344,11 @@ export const WhatsAppCenterView: React.FC<WhatsAppCenterViewProps> = ({
                 نص الإعلان أو التنبيه:
               </label>
               <textarea
+                inputMode="text"
+                autoComplete="on"
+                autoCorrect="on"
+                autoCapitalize="sentences"
+                spellCheck={true}
                 rows={3}
                 value={customBroadcastText}
                 onChange={(e) => setCustomBroadcastText(e.target.value)}
@@ -1458,6 +1463,11 @@ export const WhatsAppCenterView: React.FC<WhatsAppCenterViewProps> = ({
                     اسم الجروب (يُعوض في {'{GROUP_NAME}'}):
                   </label>
                   <input
+                    inputMode="text"
+                    autoComplete="on"
+                    autoCorrect="on"
+                    autoCapitalize="sentences"
+                    spellCheck={true}
                     type="text"
                     value={groupLinkName}
                     onChange={(e) => setGroupLinkName(e.target.value)}
@@ -1471,6 +1481,11 @@ export const WhatsAppCenterView: React.FC<WhatsAppCenterViewProps> = ({
                     رابط جروب الواتساب: *
                   </label>
                   <input
+                    inputMode="url"
+                    autoComplete="url"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
                     type="url"
                     dir="ltr"
                     value={groupLinkUrl}
@@ -1486,6 +1501,11 @@ export const WhatsAppCenterView: React.FC<WhatsAppCenterViewProps> = ({
                   محتوى الرسالة المطلوب إرسالها للجروب ({'{MESSAGE_CONTENT}'}): *
                 </label>
                 <textarea
+                  inputMode="text"
+                  autoComplete="on"
+                  autoCorrect="on"
+                  autoCapitalize="sentences"
+                  spellCheck={true}
                   rows={3}
                   value={groupMessageContent}
                   onChange={(e) => setGroupMessageContent(e.target.value)}
@@ -1541,6 +1561,11 @@ export const WhatsAppCenterView: React.FC<WhatsAppCenterViewProps> = ({
                 {isEditingGroupInlineTemplate ? (
                   <>
                     <textarea
+                      inputMode="text"
+                      autoComplete="on"
+                      autoCorrect="on"
+                      autoCapitalize="sentences"
+                      spellCheck={true}
                       rows={4}
                       value={groupTemplate}
                       onChange={(e) => setGroupTemplate(e.target.value)}
@@ -1785,6 +1810,11 @@ export const WhatsAppCenterView: React.FC<WhatsAppCenterViewProps> = ({
                     اسم القالب الجديد: *
                   </label>
                   <input
+                    inputMode="text"
+                    autoComplete="on"
+                    autoCorrect="on"
+                    autoCapitalize="sentences"
+                    spellCheck={true}
                     type="text"
                     value={newTemplateTitle}
                     onChange={(e) => setNewTemplateTitle(e.target.value)}
@@ -1798,6 +1828,11 @@ export const WhatsAppCenterView: React.FC<WhatsAppCenterViewProps> = ({
                     نص رسالة القالب: *
                   </label>
                   <textarea
+                    inputMode="text"
+                    autoComplete="on"
+                    autoCorrect="on"
+                    autoCapitalize="sentences"
+                    spellCheck={true}
                     ref={newTemplateTextareaRef}
                     rows={4}
                     value={newTemplateContent}
@@ -1945,6 +1980,11 @@ export const WhatsAppCenterView: React.FC<WhatsAppCenterViewProps> = ({
                           </span>
                           {isEditingCustom ? (
                             <input
+                              inputMode="text"
+                              autoComplete="on"
+                              autoCorrect="on"
+                              autoCapitalize="sentences"
+                              spellCheck={true}
                               type="text"
                               value={draft.title}
                               onChange={(e) =>
@@ -2047,6 +2087,11 @@ export const WhatsAppCenterView: React.FC<WhatsAppCenterViewProps> = ({
                       {isEditingCustom ? (
                         <>
                           <textarea
+                            inputMode="text"
+                            autoComplete="on"
+                            autoCorrect="on"
+                            autoCapitalize="sentences"
+                            spellCheck={true}
                             rows={3}
                             value={draft.content}
                             onChange={(e) =>
@@ -2172,6 +2217,11 @@ export const WhatsAppCenterView: React.FC<WhatsAppCenterViewProps> = ({
                       {isEditing ? (
                         <>
                           <textarea
+                            inputMode="text"
+                            autoComplete="on"
+                            autoCorrect="on"
+                            autoCapitalize="sentences"
+                            spellCheck={true}
                             rows={3}
                             value={templatesMap[meta.key]}
                             onChange={(e) => updateTemplateField(meta.key, e.target.value)}
@@ -2454,6 +2504,11 @@ export const WhatsAppCenterView: React.FC<WhatsAppCenterViewProps> = ({
                 <div className="relative">
                   <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
+                    inputMode="search"
+                    autoComplete="off"
+                    autoCorrect="on"
+                    autoCapitalize="none"
+                    spellCheck={true}
                     type="text"
                     autoFocus
                     value={templateStudentSearch}

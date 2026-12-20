@@ -9,13 +9,12 @@ import {
   Calendar,
   Settings,
   User,
-  BookOpen,
-  Shield,
   ArrowLeftRight,
   FileSpreadsheet,
   Volume2,
   FolderCheck,
   Info,
+  Briefcase,
 } from 'lucide-react';
 import { isTabPermitted } from '../constants/permissions';
 
@@ -47,18 +46,11 @@ export const MoreMenuDrawer: React.FC<MoreMenuDrawerProps> = ({
       color: 'text-teal-700 bg-teal-50 dark:bg-teal-950/50 dark:text-teal-300',
     },
     {
-      id: 'staff-team',
-      title: 'فريق العمل والصلاحيات',
-      description: 'تسجيل فرق العمل والأقسام وتحديد صلاحيات كل قسم',
-      icon: Shield,
-      color: 'text-cyan-700 bg-cyan-50 dark:bg-cyan-950/50 dark:text-cyan-300',
-    },
-    {
-      id: 'subjects',
-      title: 'تسجيل المواد الدراسية',
-      description: 'إضافة وتعديل المواد وربطها بالمجموعات',
-      icon: BookOpen,
-      color: 'text-indigo-700 bg-indigo-50 dark:bg-indigo-950/50 dark:text-indigo-300',
+      id: 'hr-departments',
+      title: 'إدارة الأقسام والموظفين',
+      description: 'الأقسام، الموظفون، الحضور، الصلاحيات وكلمات المرور والرواتب',
+      icon: Briefcase,
+      color: 'text-teal-700 bg-teal-50 dark:bg-teal-950/50 dark:text-teal-300',
     },
     {
       id: 'payments',
@@ -83,8 +75,8 @@ export const MoreMenuDrawer: React.FC<MoreMenuDrawerProps> = ({
     },
     {
       id: 'centers',
-      title: 'المراكز والمجموعات',
-      description: 'إدارة السناتر، المجموعات الدراسية والأسعار',
+      title: 'المراكز والمجموعات والمواد',
+      description: 'إدارة السناتر، المجموعات الدراسية، المواد والأسعار',
       icon: Building2,
       color: 'text-purple-700 bg-purple-50 dark:bg-purple-950/50 dark:text-purple-300',
     },
@@ -188,7 +180,9 @@ export const MoreMenuDrawer: React.FC<MoreMenuDrawerProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-4 max-h-[65vh] overflow-y-auto">
               {menuItems.map((item) => {
                 const Icon = item.icon;
-                const active = currentTab === item.id;
+                const active =
+                  currentTab === item.id ||
+                  (item.id === 'centers' && currentTab === 'subjects');
                 return (
                   <button
                     key={item.id}

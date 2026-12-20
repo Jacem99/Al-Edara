@@ -70,6 +70,11 @@ export const NumericInput: React.FC<NumericInputProps> = ({
     <input
       {...rest}
       type="number"
+      inputMode={rest.inputMode ?? 'decimal'}
+      autoComplete={rest.autoComplete ?? 'off'}
+      autoCorrect={rest.autoCorrect ?? 'off'}
+      autoCapitalize={rest.autoCapitalize ?? 'none'}
+      spellCheck={rest.spellCheck ?? false}
       value={isFocused ? draftValue : externalStr}
       onFocus={handleFocus}
       onChange={handleChange}

@@ -325,6 +325,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <div className="relative">
             <Search className="w-5 h-5 absolute right-4 top-3.5 text-slate-400 pointer-events-none" />
             <input
+              inputMode="search"
+              autoComplete="off"
+              autoCorrect="on"
+              autoCapitalize="none"
+              spellCheck={true}
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
@@ -821,6 +826,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   اسم السنتر / المركز التعليمي *
                 </label>
                 <input
+                  inputMode="text"
+                  autoComplete="on"
+                  autoCorrect="on"
+                  autoCapitalize="sentences"
+                  spellCheck={true}
                   type="text"
                   required
                   value={centerFormName}
@@ -835,6 +845,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   العنوان / الموقع
                 </label>
                 <input
+                  inputMode="text"
+                  autoComplete="on"
+                  autoCorrect="on"
+                  autoCapitalize="sentences"
+                  spellCheck={true}
                   type="text"
                   value={centerFormLocation}
                   onChange={(e) => setCenterFormLocation(e.target.value)}
@@ -849,6 +864,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     اسم المستر المسؤول *
                   </label>
                   <input
+                    inputMode="text"
+                    autoComplete="name"
+                    autoCorrect="on"
+                    autoCapitalize="words"
+                    spellCheck={true}
                     type="text"
                     required
                     value={centerFormTeacherName}
@@ -863,6 +883,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     رقم هاتف المستر والواتساب *
                   </label>
                   <input
+                    inputMode="tel"
+                    autoComplete="tel"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
                     type="tel"
                     required
                     dir="ltr"
@@ -883,6 +908,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   اسم المساعد / الإداري بالسنتر (اختياري)
                 </label>
                 <input
+                  inputMode="text"
+                  autoComplete="name"
+                  autoCorrect="on"
+                  autoCapitalize="words"
+                  spellCheck={true}
                   type="text"
                   value={centerFormAssistant}
                   onChange={(e) => setCenterFormAssistant(e.target.value)}
@@ -896,6 +926,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   ملاحظات السنتر
                 </label>
                 <textarea
+                  inputMode="text"
+                  autoComplete="on"
+                  autoCorrect="on"
+                  autoCapitalize="sentences"
+                  spellCheck={true}
                   rows={2}
                   value={centerFormNotes}
                   onChange={(e) => setCenterFormNotes(e.target.value)}
@@ -986,6 +1021,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     اسم المستلم (طالب / ولي أمر)
                   </label>
                   <input
+                    inputMode="text"
+                    autoComplete="name"
+                    autoCorrect="on"
+                    autoCapitalize="words"
+                    spellCheck={true}
                     type="text"
                     value={whatsappRecipientName}
                     onChange={(e) => setWhatsappRecipientName(e.target.value)}
@@ -999,6 +1039,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     رقم هاتف المستلم (واتساب) *
                   </label>
                   <input
+                    inputMode="tel"
+                    autoComplete="tel"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
                     type="tel"
                     required
                     dir="ltr"
@@ -1065,6 +1110,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   نص الرسالة المرسلة *
                 </label>
                 <textarea
+                  inputMode="text"
+                  autoComplete="on"
+                  autoCorrect="on"
+                  autoCapitalize="sentences"
+                  spellCheck={true}
                   rows={4}
                   required
                   value={whatsappMsgText}
