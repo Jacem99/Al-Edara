@@ -248,6 +248,7 @@ export const ExamsGradesView: React.FC<ExamsGradesViewProps> = ({ teacher }) => 
   const [selectedMonth, setSelectedMonth] = useState<string>(
     new Date().toISOString().slice(0, 7) // "YYYY-MM"
   );
+  const [selectedCenterId, setSelectedCenterId] = useState<number | ''>('');
   const [selectedGroupId, setSelectedGroupId] = useState<number | ''>('');
   const [selectedExamId, setSelectedExamId] = useState<number | ''>('');
   const [loading, setLoading] = useState(false);
@@ -400,10 +401,16 @@ export const ExamsGradesView: React.FC<ExamsGradesViewProps> = ({ teacher }) => 
         getGroups(),
         getExams({
           month: selectedMonth || undefined,
+          center_id: selectedCenterId ? Number(selectedCenterId) : undefined,
           group_id: selectedGroupId ? Number(selectedGroupId) : undefined,
         }),
       ]);
       setCenters(cList);
+      if (cList.length === 1) {
+        setSelectedCenterId((prev) => (prev === cList[0].id ? prev : cList[0].id));
+        setFormCenterId((prev) => (prev === cList[0].id ? prev : cList[0].id));
+        setCongratsCenterId((prev) => (prev === cList[0].id ? prev : cList[0].id));
+      }
       setGroups(gList);
       setExams(eList);
 
@@ -430,7 +437,7 @@ export const ExamsGradesView: React.FC<ExamsGradesViewProps> = ({ teacher }) => 
 
   useEffect(() => {
     loadData();
-  }, [selectedMonth, selectedGroupId]);
+  }, [selectedMonth, selectedCenterId, selectedGroupId]);
 
   useEffect(() => {
     if (!isFullScoreModalOpen) return;
@@ -509,7 +516,7 @@ export const ExamsGradesView: React.FC<ExamsGradesViewProps> = ({ teacher }) => 
   };
 
   const handleOpenCongratsModal = () => {
-    setCongratsCenterId('');
+    setCongratsCenterId(centers.length === 1 ? centers[0].id : '');
     setCongratsGroupId('');
     setCongratsMonth('all');
     setCongratsWeek('all');
@@ -681,6 +688,17 @@ export const ExamsGradesView: React.FC<ExamsGradesViewProps> = ({ teacher }) => 
   // Save all grades
   const handleSaveAllGrades = async () => {
     if (!activeExam) return;
+    if (!activeExam.center_id || !activeExam.group_id) {
+      void showAppAlert('لا يمكن تسجيل أو حفظ الدرجات إلا بعد تحديد المركز والمجموعة الدراسية التابع لها الامتحان.');
+      return;
+    }
+    const matchingGroup = groups.find(
+      (g) => g.id === Number(activeExam.group_id) && g.center_id === Number(activeExam.center_id)
+    );
+    if (!matchingGroup) {
+      void showAppAlert('تأكد من أن المركز والمجموعة الدراسية للامتحان مسجلان ومطابقان قبل حفظ الدرجات.');
+      return;
+    }
 
     for (const item of gradingList) {
       const stId = item.student.id;
@@ -855,10 +873,15 @@ export const ExamsGradesView: React.FC<ExamsGradesViewProps> = ({ teacher }) => 
       }
     }
 
-    if (!defaultCenterId && centers.length > 0) {
+    if (!defaultCenterId && selectedCenterId) {
+      defaultCenterId = Number(selectedCenterId);
+    } else if (!defaultCenterId && centers.length === 1) {
       defaultCenterId = centers[0].id;
+    }
+
+    if (defaultCenterId && !defaultGroupId) {
       const matching = groups.filter((g) => g.center_id === defaultCenterId);
-      if (matching.length > 0) {
+      if (matching.length === 1) {
         defaultGroupId = matching[0].id;
       }
     }
@@ -899,11 +922,18 @@ export const ExamsGradesView: React.FC<ExamsGradesViewProps> = ({ teacher }) => 
   const handleCreateExamSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!formCenterId) {
-      void showAppAlert('يرجى اختيار السنتر أو المركز التعليمي');
+      void showAppAlert('لا يمكن تسجيل الامتحان بدون اختيار السنتر أو المركز التعليمي');
       return;
     }
     if (!formGroupId) {
-      void showAppAlert('يرجى اختيار المجموعة الدراسية');
+      void showAppAlert('لا يمكن تسجيل الامتحان بدون اختيار المجموعة الدراسية');
+      return;
+    }
+    const validGroupForCenter = groups.find(
+      (g) => g.id === Number(formGroupId) && g.center_id === Number(formCenterId)
+    );
+    if (!validGroupForCenter) {
+      void showAppAlert('المجموعة المختارة غير تابعة لهذا المركز، يرجى اختيار المركز والمجموعة الصحيحة');
       return;
     }
     if (!formIsNoExam && (!formMaxScore || Number(formMaxScore) < 1)) {
@@ -940,6 +970,9 @@ export const ExamsGradesView: React.FC<ExamsGradesViewProps> = ({ teacher }) => 
       setIsCreateOpen(false);
       setEditingExamId(null);
       setSelectedMonth(formMonth);
+      if (selectedCenterId && Number(selectedCenterId) !== Number(formCenterId)) {
+        setSelectedCenterId(Number(formCenterId));
+      }
       if (selectedGroupId && Number(selectedGroupId) !== Number(formGroupId)) {
         setSelectedGroupId(Number(formGroupId));
       }
@@ -1117,13 +1150,16 @@ export const ExamsGradesView: React.FC<ExamsGradesViewProps> = ({ teacher }) => 
   const weeklyExamsMap = useMemo(() => {
     const map: Record<number, Exam[]> = {};
     exams.forEach((ex) => {
-      if (!selectedGroupId || ex.group_id === Number(selectedGroupId)) {
+      if (
+        (!selectedCenterId || ex.center_id === Number(selectedCenterId)) &&
+        (!selectedGroupId || ex.group_id === Number(selectedGroupId))
+      ) {
         if (!map[ex.week_number]) map[ex.week_number] = [];
         map[ex.week_number].push(ex);
       }
     });
     return map;
-  }, [exams, selectedGroupId]);
+  }, [exams, selectedCenterId, selectedGroupId]);
 
   const fullScoreSummary = useMemo(() => {
     const uniqueStudents = new Set<number>();
@@ -1229,6 +1265,7 @@ export const ExamsGradesView: React.FC<ExamsGradesViewProps> = ({ teacher }) => 
   const handleOpenGradesExportModal = async (format: 'pdf' | 'excel') => {
     try {
       const allRows = await getAllExamGradesForExport({
+        center_id: selectedCenterId ? Number(selectedCenterId) : undefined,
         group_id: selectedGroupId ? Number(selectedGroupId) : undefined,
       });
       if (allRows.length === 0) {
@@ -1293,6 +1330,7 @@ export const ExamsGradesView: React.FC<ExamsGradesViewProps> = ({ teacher }) => 
       const allRows =
         providedRows ||
         (await getAllExamGradesForExport({
+          center_id: selectedCenterId ? Number(selectedCenterId) : undefined,
           group_id: selectedGroupId ? Number(selectedGroupId) : undefined,
         }));
 
@@ -1341,9 +1379,12 @@ export const ExamsGradesView: React.FC<ExamsGradesViewProps> = ({ teacher }) => 
         })
         .join('');
 
+      const centerLabel = selectedCenterId
+        ? `السنتر: ${centers.find((c) => c.id === Number(selectedCenterId))?.name || ''}`
+        : 'جميع السناتر';
       const filterLabel = selectedGroupId
-        ? `المجموعة: ${groups.find((g) => g.id === Number(selectedGroupId))?.name || ''} · ${scopeLabel}`
-        : `جميع المجموعات · ${scopeLabel}`;
+        ? `${centerLabel} · المجموعة: ${groups.find((g) => g.id === Number(selectedGroupId))?.name || ''} · ${scopeLabel}`
+        : `${centerLabel} · جميع المجموعات · ${scopeLabel}`;
 
       const html = `
         <div class="print-card">
@@ -1421,6 +1462,7 @@ export const ExamsGradesView: React.FC<ExamsGradesViewProps> = ({ teacher }) => 
       const allRows =
         providedRows ||
         (await getAllExamGradesForExport({
+          center_id: selectedCenterId ? Number(selectedCenterId) : undefined,
           group_id: selectedGroupId ? Number(selectedGroupId) : undefined,
         }));
 
@@ -1926,7 +1968,37 @@ export const ExamsGradesView: React.FC<ExamsGradesViewProps> = ({ teacher }) => 
 
       {/* Month & Group Filter Strip */}
       <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div>
+            <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+              المركز التعليمي (السنتر):
+            </label>
+            <ModernSelect
+              value={selectedCenterId ? String(selectedCenterId) : ''}
+              onChange={(val) => {
+                const nextCenterId = val ? Number(val) : '';
+                setSelectedCenterId(nextCenterId);
+                if (nextCenterId && selectedGroupId) {
+                  const gObj = groups.find((g) => g.id === Number(selectedGroupId));
+                  if (gObj && gObj.center_id !== nextCenterId) {
+                    setSelectedGroupId('');
+                  }
+                }
+              }}
+              title="اختر السنتر"
+              placeholder={centers.length === 0 ? 'لا توجد سناتر مسجلة' : 'جميع السناتر'}
+              triggerClassName="bg-white dark:bg-slate-800"
+              options={
+                centers.length === 1
+                  ? centers.map((c) => ({ value: String(c.id), label: c.name }))
+                  : [
+                      { value: '', label: 'جميع السناتر' },
+                      ...centers.map((c) => ({ value: String(c.id), label: c.name })),
+                    ]
+              }
+            />
+          </div>
+
           <div>
             <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
               اختر الشهر من القائمة:
@@ -1967,11 +2039,13 @@ export const ExamsGradesView: React.FC<ExamsGradesViewProps> = ({ teacher }) => 
               triggerClassName="bg-white dark:bg-slate-800"
               options={[
                 { value: '', label: 'جميع المجموعات' },
-                ...groups.map((g) => ({
-                  value: String(g.id),
-                  label: `${g.name} - ${g.grade}`,
-                  sublabel: g.center_name,
-                })),
+                ...groups
+                  .filter((g) => !selectedCenterId || g.center_id === Number(selectedCenterId))
+                  .map((g) => ({
+                    value: String(g.id),
+                    label: `${g.name} - ${g.grade}`,
+                    sublabel: g.center_name,
+                  })),
               ]}
             />
           </div>
@@ -2540,10 +2614,14 @@ export const ExamsGradesView: React.FC<ExamsGradesViewProps> = ({ teacher }) => 
                   title="اختر السنتر"
                   placeholder="-- اختر السنتر --"
                   triggerClassName="bg-white dark:bg-slate-800"
-                  options={[
-                    { value: '', label: '-- اختر السنتر --' },
-                    ...centers.map((c) => ({ value: String(c.id), label: c.name })),
-                  ]}
+                  options={
+                    centers.length === 1
+                      ? centers.map((c) => ({ value: String(c.id), label: c.name }))
+                      : [
+                          { value: '', label: '-- اختر السنتر --' },
+                          ...centers.map((c) => ({ value: String(c.id), label: c.name })),
+                        ]
+                  }
                 />
               </div>
 

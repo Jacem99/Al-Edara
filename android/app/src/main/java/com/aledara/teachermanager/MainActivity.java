@@ -9,6 +9,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         registerPlugin(NativeExternalLauncherPlugin.class);
+        registerPlugin(BackupSchedulerPlugin.class);
         super.onCreate(savedInstanceState);
         Window window = getWindow();
         if (window != null) {

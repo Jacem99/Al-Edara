@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Check, ChevronDown, Search, X } from 'lucide-react';
 
 export interface ModernSelectOption {
@@ -120,17 +121,21 @@ export const ModernSelect: React.FC<ModernSelectProps> = ({
         <ChevronDown className="w-4 h-4 shrink-0 text-slate-400" />
       </button>
 
-      {isOpen && (
-        <div
-          onClick={() => {
-            if (!keepOpenOnSelect) setIsOpen(false);
-          }}
-          className="fixed inset-0 z-[90] flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-sm p-0 sm:p-4"
-        >
+      {isOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
           <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl max-h-[85dvh] flex flex-col overflow-hidden text-right"
+            dir="rtl"
+            onClick={(e) => {
+              e.stopPropagation();
+              if (!keepOpenOnSelect) setIsOpen(false);
+            }}
+            className="fixed inset-0 z-[120] flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-sm pt-[max(env(safe-area-inset-top,0px),16px)] px-0 pb-0 sm:p-4"
           >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl max-h-full sm:max-h-[85dvh] flex flex-col overflow-hidden text-right pb-[env(safe-area-inset-bottom,0px)]"
+            >
             {/* Mobile Sheet Handle */}
             <div className="sm:hidden flex justify-center pt-2.5 pb-1 shrink-0">
               <div className="w-10 h-1 rounded-full bg-slate-300 dark:bg-slate-700" />
@@ -295,8 +300,9 @@ export const ModernSelect: React.FC<ModernSelectProps> = ({
               )}
             </div>
           </div>
-        </div>
-      )}
+        </div>,
+          document.body
+        )}
     </div>
   );
 };

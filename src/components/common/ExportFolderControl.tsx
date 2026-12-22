@@ -53,8 +53,8 @@ export const ExportFolderControl: React.FC<ExportFolderControlProps> = ({
       >
         <FolderCheck className="w-4 h-4 text-teal-700 dark:text-teal-400 shrink-0" />
         <span className="text-teal-900 dark:text-teal-200 leading-relaxed">
-          على Android يتم حفظ جميع الملفات المصدرة تلقائياً داخل{' '}
-          <strong>المستندات / Al-Edara (الإدارة)</strong> مع إتاحة قائمة المشاركة المباشرة للنظام.
+          على Android يحاول التطبيق حفظ الملفات المصدرة داخل{' '}
+          <strong>Documents/الإدارة</strong> تلقائياً مع إتاحة قائمة المشاركة المباشرة للنظام.
         </span>
       </div>
     );

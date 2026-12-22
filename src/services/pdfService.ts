@@ -12,6 +12,21 @@ import { PaymentRecord, Student, TeacherSettings, Exam, ExamGrade } from '../typ
 import { sound } from './soundService';
 import { isCapacitorNativeApp, saveExportedBlobNatively } from './nativeStorage';
 import { showAppAlert, showAppToast } from './appDialogService';
+import {
+  formatLateMinutesLabel,
+  getAttendanceStructuredDetails,
+  getHomeworkLabel,
+  summarizeStudentAttendanceNotes,
+} from '../constants/attendanceNotes';
+
+function escapePdfHtml(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 export const PDF_ISSUER_FOOTER_TEXT = 'صدر من منظمة MK - المنظمة التابعة لمستر مصطفى خليل';
 
@@ -521,24 +536,83 @@ export function generateStudentReportHtml(reportData: {
     7: 'الحصة السابعة',
   };
 
-  const attendanceRows = (reportData.allAttendance || []).map((att) => {
+  const notesSummary = summarizeStudentAttendanceNotes(reportData.allAttendance || []);
+  const allAttendanceList = reportData.allAttendance || [];
+  const hasRecitationColumn = notesSummary.hasRecitationRecords;
+  const hasExtraNotesColumn = allAttendanceList.some((att) => {
+    if (att.status !== 'present') return Boolean(att.teacher_notes?.trim());
+    return getAttendanceStructuredDetails(att.teacher_notes).customNotes.length > 0;
+  });
+  const attendanceColCount = 10 + (hasRecitationColumn ? 1 : 0) + (hasExtraNotesColumn ? 1 : 0);
+
+  const cellStyle = 'padding: 5px 3px; font-size: 8.5px; text-align: center; vertical-align: middle; line-height: 1.35;';
+
+  const attendanceRows = allAttendanceList.map((att) => {
     const absLabel = att.session_number
       ? `غائب (${ordinalMap[att.session_number] || `الحصة ${att.session_number}`})`
       : 'غائب';
     const isMakeup = att.status === 'present' && att.group_id && att.group_id !== student.group_id;
-    const grpDisplay = `${att.group_name || student.group_name || '—'}${isMakeup ? ' (تعويض)' : ''}`;
+    const grpDisplay = `${escapePdfHtml(att.group_name || student.group_name || '—')}${isMakeup ? ' (تعويض)' : ''}`;
+    const isPresentRow = att.status === 'present';
+    const details = isPresentRow ? getAttendanceStructuredDetails(att.teacher_notes) : null;
+    const lateMins =
+      isPresentRow && att.late_minutes !== null && att.late_minutes !== undefined
+        ? Math.max(0, Math.round(Number(att.late_minutes) || 0))
+        : 0;
+    const lateLabel = formatLateMinutesLabel(att.late_minutes, att.status);
+    const lateCell = isPresentRow
+      ? `<td style="${cellStyle} white-space: nowrap; color:${lateMins > 0 ? '#b45309' : '#475569'}; font-weight:${lateMins > 0 ? '800' : '600'}; background:${lateMins > 0 ? '#fffbeb' : 'transparent'};">${escapePdfHtml(lateLabel)}</td>`
+      : `<td style="${cellStyle} color:#94a3b8;">—</td>`;
+
+    const toolsCell = details
+      ? `<td style="${cellStyle} color:${details.toolsIsAlert ? '#b91c1c' : '#166534'}; font-weight:${details.toolsIsAlert ? '800' : '600'}; background:${details.toolsIsAlert ? '#fef2f2' : 'transparent'};">${escapePdfHtml(details.toolsLabel)}</td>`
+      : `<td style="${cellStyle} color:#94a3b8;">—</td>`;
+
+    const focusCell = details
+      ? `<td style="${cellStyle} color:${details.focusIsAlert ? '#000000' : '#166534'}; font-weight:${details.focusIsAlert ? '800' : '600'}; background:transparent;">${escapePdfHtml(details.focusLabel)}</td>`
+      : `<td style="${cellStyle} color:#94a3b8;">—</td>`;
+
+    const prepCell = details?.preparationIsAlert
+      ? `<td style="${cellStyle} color:#b91c1c; font-weight:800; background:#fef2f2;">${escapePdfHtml(details.preparationLabel)}</td>`
+      : details?.preparationStatus === 'studied'
+      ? `<td style="${cellStyle} color:#166534; font-weight:600;">${escapePdfHtml(details.preparationLabel)}</td>`
+      : `<td style="${cellStyle} color:#64748b;">${escapePdfHtml(details?.preparationLabel || '—')}</td>`;
+
+    const excellenceCell = details?.excellenceLabel
+      ? `<td style="${cellStyle} color:#4338ca; font-weight:800; background:#eef2ff;">متميز 🌟👏</td>`
+      : `<td style="${cellStyle} color:#94a3b8;">—</td>`;
+
+    const recitationCell = hasRecitationColumn
+      ? details?.recitationLabel
+        ? `<td style="${cellStyle} color:${details.recitationStatus === 'not_memorized' ? '#b91c1c' : details.recitationStatus === 'partial' ? '#b45309' : details.recitationStatus === 'completed' ? '#166534' : '#475569'}; font-weight:${details.recitationStatus === 'none' ? '500' : '700'};">${escapePdfHtml(details.recitationLabel)}</td>`
+        : `<td style="${cellStyle} color:#94a3b8;">—</td>`
+      : '';
+
+    const extraText = details
+      ? details.customNotes.join(' - ')
+      : att.teacher_notes?.trim() || '';
+    const extraCell = hasExtraNotesColumn
+      ? `<td style="${cellStyle} color:${isPresentRow ? '#475569' : '#991b1b'};">${extraText ? escapePdfHtml(extraText) : '—'}</td>`
+      : '';
+
     return `
     <tr>
-      <td>${att.lesson_date}</td>
-      <td style="font-size: 11px;">${grpDisplay}</td>
-      <td style="text-align: center;">
-        <span class="badge ${att.status === 'present' ? 'badge-present' : 'badge-absent'}">
-          ${att.status === 'present' ? 'حاضر' : absLabel}
+      <td style="${cellStyle} white-space: nowrap; font-weight: 600;">${escapePdfHtml(att.lesson_date)}</td>
+      <td style="${cellStyle}">${grpDisplay}</td>
+      <td style="${cellStyle}">
+        <span class="badge ${isPresentRow ? 'badge-present' : 'badge-absent'}" style="font-size: 8px; padding: 2px 4px;">
+          ${isPresentRow ? 'حاضر' : escapePdfHtml(absLabel)}
         </span>
       </td>
-      <td>${att.attendance_time || '—'}</td>
-      <td>${att.homework_status === 'completed' ? 'تم بالكامل' : att.homework_status === 'partial' ? 'جزئي' : 'لم ينجز'}</td>
-      <td style="font-size: 11px; color: #475569;">${att.teacher_notes || '—'}</td>
+      <td style="${cellStyle} white-space: nowrap;" dir="ltr">${escapePdfHtml(att.attendance_time || '—')}</td>
+      ${lateCell}
+      <td style="${cellStyle}">${escapePdfHtml(getHomeworkLabel(att.homework_status))}</td>
+      ${toolsCell}
+      ${focusCell}
+      ${prepCell}
+      ${excellenceCell}
+      ${recitationCell}
+      ${extraCell}
     </tr>
   `;
   }).join('');
@@ -663,21 +737,73 @@ export function generateStudentReportHtml(reportData: {
 
       <!-- Section 2: Attendance -->
       <h3 style="font-size: 14px; font-weight: 700; color: #0f766e; margin-top: 20px; margin-bottom: 8px;">
-        ثانياً: سجل الحضور والانضباط والواجبات
+        ثانياً: سجل الحضور والانضباط والواجبات والملاحظات
       </h3>
-      <table>
+      ${
+        notesSummary.presentSessions > 0
+          ? `
+        <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 10px;">
+          <div style="border: 1px solid #e2e8f0; border-radius: 6px; padding: 6px 8px; text-align: center; background: ${notesSummary.missingToolsCount > 0 ? '#fef2f2' : '#f0fdf4'};">
+            <div style="font-size: 10px; color: #475569; font-weight: 700;">الأدوات</div>
+            <div style="font-size: 11px; font-weight: 800; color: ${notesSummary.missingToolsCount > 0 ? '#b91c1c' : '#166534'};">
+              كاملة: ${notesSummary.toolsCompleteCount} | نقص: ${notesSummary.missingToolsCount}
+            </div>
+          </div>
+          <div style="border: 1px solid #e2e8f0; border-radius: 6px; padding: 6px 8px; text-align: center; background: ${notesSummary.lowFocusCount > 0 ? '#fef2f2' : '#f0fdf4'};">
+            <div style="font-size: 10px; color: #475569; font-weight: 700;">التركيز</div>
+            <div style="font-size: 11px; font-weight: 800; color: ${notesSummary.lowFocusCount > 0 ? '#b91c1c' : '#166534'};">
+              كامل: ${notesSummary.focusCompleteCount} | تنبيه: ${notesSummary.lowFocusCount}
+            </div>
+          </div>
+          <div style="border: 1px solid #e2e8f0; border-radius: 6px; padding: 6px 8px; text-align: center; background: ${notesSummary.unpreparedCount > 0 ? '#fef2f2' : '#f8fafc'};">
+            <div style="font-size: 10px; color: #475569; font-weight: 700;">عدم مذاكرة الحصة السابقة</div>
+            <div style="font-size: 11px; font-weight: 800; color: ${notesSummary.unpreparedCount > 0 ? '#b91c1c' : '#475569'};">
+              ${notesSummary.unpreparedCount} مرة
+            </div>
+          </div>
+          <div style="border: 1px solid #e2e8f0; border-radius: 6px; padding: 6px 8px; text-align: center; background: ${notesSummary.excellenceCount > 0 ? '#eef2ff' : '#f8fafc'};">
+            <div style="font-size: 10px; color: #475569; font-weight: 700;">مرات التميز</div>
+            <div style="font-size: 11px; font-weight: 800; color: ${notesSummary.excellenceCount > 0 ? '#4338ca' : '#475569'};">
+              ${notesSummary.excellenceCount} مرة
+            </div>
+          </div>
+        </div>
+        ${
+          notesSummary.totalLateMinutes > 0
+            ? `<div style="margin-bottom: 10px; padding: 6px 10px; border-radius: 6px; background: #fffbeb; border: 1px solid #fde68a; font-size: 10.5px; color: #92400e; font-weight: 700;">
+                إجمالي وقت التأخير: ${notesSummary.totalLateMinutes} دقيقة (${notesSummary.lateSessionsCount} حصة)
+              </div>`
+            : ''
+        }
+        ${
+          notesSummary.hasRecitationRecords
+            ? `<div style="margin-bottom: 10px; padding: 6px 10px; border-radius: 6px; background: #f8fafc; border: 1px solid #e2e8f0; font-size: 10.5px; color: #334155; font-weight: 700;">
+                ملخص التسميع: كاملة (${notesSummary.recitationCompletedCount}) · جزئي (${notesSummary.recitationPartialCount}) · لم يسمّع (${notesSummary.recitationNotMemorizedCount})
+              </div>`
+            : ''
+        }
+      `
+          : ''
+      }
+      <table style="table-layout: fixed; width: 100%; border-collapse: collapse;">
         <thead>
           <tr>
-            <th>تاريخ الحصة</th>
-            <th>المجموعة</th>
-            <th style="text-align: center;">الحالة</th>
-            <th>وقت الحضور</th>
-            <th>أداء الواجب</th>
-            <th>ملاحظات المدرس</th>
+            <th style="padding: 6px 3px; font-size: 8.5px; text-align: center; width: 9.5%;">تاريخ الحصة</th>
+            <th style="padding: 6px 3px; font-size: 8.5px; text-align: center; width: 9%;">المجموعة</th>
+            <th style="padding: 6px 3px; font-size: 8.5px; text-align: center; width: 6.5%;">الحالة</th>
+            <th style="padding: 6px 3px; font-size: 8.5px; text-align: center; width: 8%;">الوقت</th>
+            <th style="padding: 6px 3px; font-size: 8.5px; text-align: center; width: 7.5%;">وقت التأخير</th>
+            <th style="padding: 6px 3px; font-size: 8.5px; text-align: center; width: 8%;">الواجب</th>
+            <th style="padding: 6px 3px; font-size: 8.5px; text-align: center;">الأدوات</th>
+            <th style="padding: 6px 3px; font-size: 8.5px; text-align: center;">التركيز</th>
+            <th style="padding: 6px 3px; font-size: 8.5px; text-align: center;">التحضير</th>
+            <th style="padding: 6px 3px; font-size: 8.5px; text-align: center; width: 7.5%;">التميز</th>
+            ${hasRecitationColumn ? '<th style="padding: 6px 3px; font-size: 8.5px; text-align: center;">التسميع</th>' : ''}
+            ${hasExtraNotesColumn ? '<th style="padding: 6px 3px; font-size: 8.5px; text-align: center;">ملاحظات إضافية</th>' : ''}
           </tr>
         </thead>
         <tbody>
-          ${attendanceRows.length > 0 ? attendanceRows : '<tr><td colspan="6" style="text-align: center; color: #64748b;">لا توجد سجلات حضور مسجلة لهذا الشهر</td></tr>'}
+          ${attendanceRows.length > 0 ? attendanceRows : `<tr><td colspan="${attendanceColCount}" style="text-align: center; color: #64748b;">لا توجد سجلات حضور مسجلة لهذا الشهر</td></tr>`}
         </tbody>
       </table>
 

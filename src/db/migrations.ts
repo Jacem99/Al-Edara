@@ -15,7 +15,7 @@ import type {
   TransactionRunner,
 } from './types';
 
-export const CURRENT_SCHEMA_VERSION = 4;
+export const CURRENT_SCHEMA_VERSION = 8;
 
 const BASELINE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS teachers_settings (
@@ -150,6 +150,7 @@ CREATE TABLE IF NOT EXISTS attendance_records (
   homework_status TEXT DEFAULT 'completed',
   teacher_notes TEXT,
   session_number INTEGER,
+  late_minutes INTEGER DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT,
   UNIQUE(student_id, lesson_date, group_id)
@@ -210,7 +211,48 @@ CREATE TABLE IF NOT EXISTS backup_history (
   file_size INTEGER NOT NULL,
   record_count INTEGER NOT NULL,
   created_at TEXT NOT NULL,
-  status TEXT NOT NULL
+  status TEXT NOT NULL,
+  backup_type TEXT DEFAULT 'manual',
+  frequency TEXT,
+  file_name TEXT,
+  checksum TEXT,
+  schema_version INTEGER,
+  backup_status TEXT DEFAULT 'success',
+  verification_status TEXT DEFAULT 'verified',
+  error_message TEXT,
+  storage_destination TEXT,
+  started_at TEXT,
+  completed_at TEXT,
+  expected_record_count INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS app_storage_preferences (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  setup_completed INTEGER NOT NULL DEFAULT 0,
+  storage_mode TEXT NOT NULL DEFAULT 'internal',
+  backup_folder_label TEXT,
+  backup_folder_uri TEXT,
+  last_backup_at TEXT,
+  last_backup_size INTEGER,
+  last_backup_name TEXT,
+  setup_completed_at TEXT,
+  backup_folder_verified INTEGER NOT NULL DEFAULT 0,
+  backup_folder_permission_ok INTEGER NOT NULL DEFAULT 0,
+  backup_folder_last_checked_at TEXT,
+  backup_folder_error TEXT,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS backup_schedule_settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+  frequency TEXT NOT NULL DEFAULT 'disabled' CHECK (frequency IN ('disabled', 'daily', 'weekly', 'monthly', 'yearly')),
+  last_backup_at TEXT,
+  next_backup_at TEXT,
+  last_backup_status TEXT,
+  last_backup_error TEXT,
+  backup_schema_version INTEGER,
+  updated_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_students_code ON students(student_code);
@@ -279,6 +321,7 @@ const LEGACY_COLUMN_UPGRADES: ColumnUpgradeSpec[] = [
   { table: 'students', column: 'discount_value', definition: 'REAL DEFAULT 0' },
 
   { table: 'attendance_records', column: 'session_number', definition: 'INTEGER' },
+  { table: 'attendance_records', column: 'late_minutes', definition: 'INTEGER DEFAULT 0' },
   { table: 'attendance_records', column: 'updated_at', definition: 'TEXT' },
 
   { table: 'exams', column: 'is_no_exam', definition: 'INTEGER DEFAULT 0' },
@@ -762,6 +805,115 @@ export const MIGRATIONS: readonly MigrationDefinition[] = [
       await tx.executeScript(MIGRATION_V4_SCHEMA_SQL);
       for (const triggerSql of MIGRATION_V4_TRIGGERS) {
         await tx.run(triggerSql);
+      }
+    },
+  },
+  {
+    version: 5,
+    name: 'attendance_late_minutes_column',
+    async up(tx: TransactionRunner): Promise<void> {
+      const cols = await getTableColumns(tx, 'attendance_records');
+      if (cols.size > 0 && !cols.has('late_minutes')) {
+        await tx.run(`ALTER TABLE attendance_records ADD COLUMN late_minutes INTEGER`);
+      }
+    },
+  },
+  {
+    version: 6,
+    name: 'storage_preferences_table',
+    async up(tx: TransactionRunner): Promise<void> {
+      await tx.run(`
+        CREATE TABLE IF NOT EXISTS app_storage_preferences (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          setup_completed INTEGER NOT NULL DEFAULT 0,
+          storage_mode TEXT NOT NULL DEFAULT 'internal',
+          backup_folder_label TEXT,
+          backup_folder_uri TEXT,
+          last_backup_at TEXT,
+          last_backup_size INTEGER,
+          last_backup_name TEXT,
+          setup_completed_at TEXT,
+          updated_at TEXT NOT NULL
+        )
+      `);
+    },
+  },
+  {
+    version: 7,
+    name: 'periodic_backup_schedule_and_logs',
+    async up(tx: TransactionRunner): Promise<void> {
+      await tx.run(`
+        CREATE TABLE IF NOT EXISTS backup_schedule_settings (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+          frequency TEXT NOT NULL DEFAULT 'disabled' CHECK (frequency IN ('disabled', 'daily', 'weekly', 'monthly', 'yearly')),
+          last_backup_at TEXT,
+          next_backup_at TEXT,
+          last_backup_status TEXT,
+          last_backup_error TEXT,
+          backup_schema_version INTEGER,
+          updated_at TEXT NOT NULL
+        )
+      `);
+
+      await tx.run(
+        `INSERT OR IGNORE INTO backup_schedule_settings (
+          id, enabled, frequency, updated_at
+        ) VALUES (1, 0, 'disabled', datetime('now', 'localtime'))`
+      );
+
+      const historyCols = await getTableColumns(tx, 'backup_history');
+      if (historyCols.size > 0) {
+        const extraCols: ReadonlyArray<{ name: string; definition: string }> = [
+          { name: 'backup_type', definition: "TEXT DEFAULT 'manual'" },
+          { name: 'frequency', definition: 'TEXT' },
+          { name: 'file_name', definition: 'TEXT' },
+          { name: 'checksum', definition: 'TEXT' },
+          { name: 'schema_version', definition: 'INTEGER' },
+          { name: 'backup_status', definition: "TEXT DEFAULT 'success'" },
+          { name: 'verification_status', definition: "TEXT DEFAULT 'verified'" },
+          { name: 'error_message', definition: 'TEXT' },
+          { name: 'storage_destination', definition: 'TEXT' },
+        ];
+        for (const col of extraCols) {
+          if (!historyCols.has(col.name)) {
+            await tx.run(`ALTER TABLE backup_history ADD COLUMN ${col.name} ${col.definition}`);
+          }
+        }
+      }
+    },
+  },
+  {
+    version: 8,
+    name: 'saf_backup_folder_verification_and_audit_columns',
+    async up(tx: TransactionRunner): Promise<void> {
+      const historyCols = await getTableColumns(tx, 'backup_history');
+      if (historyCols.size > 0) {
+        const extraHistoryCols: ReadonlyArray<{ name: string; definition: string }> = [
+          { name: 'started_at', definition: 'TEXT' },
+          { name: 'completed_at', definition: 'TEXT' },
+          { name: 'expected_record_count', definition: 'INTEGER' },
+        ];
+        for (const col of extraHistoryCols) {
+          if (!historyCols.has(col.name)) {
+            await tx.run(`ALTER TABLE backup_history ADD COLUMN ${col.name} ${col.definition}`);
+          }
+        }
+      }
+
+      const prefsCols = await getTableColumns(tx, 'app_storage_preferences');
+      if (prefsCols.size > 0) {
+        const extraPrefsCols: ReadonlyArray<{ name: string; definition: string }> = [
+          { name: 'backup_folder_verified', definition: 'INTEGER NOT NULL DEFAULT 0' },
+          { name: 'backup_folder_permission_ok', definition: 'INTEGER NOT NULL DEFAULT 0' },
+          { name: 'backup_folder_last_checked_at', definition: 'TEXT' },
+          { name: 'backup_folder_error', definition: 'TEXT' },
+        ];
+        for (const col of extraPrefsCols) {
+          if (!prefsCols.has(col.name)) {
+            await tx.run(`ALTER TABLE app_storage_preferences ADD COLUMN ${col.name} ${col.definition}`);
+          }
+        }
       }
     },
   },

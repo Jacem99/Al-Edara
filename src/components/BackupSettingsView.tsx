@@ -1,63 +1,147 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import {
-  ShieldCheck,
   Download,
   Upload,
-  Lock,
-  RefreshCw,
-  Database,
   Smartphone,
   AlertTriangle,
   CheckCircle,
-  FileCode,
   HardDrive,
-  KeyRound,
-  RotateCcw,
-  FolderOpen,
-  Link2,
-  Unlink,
   Check,
+  Clock,
+  FolderOpen,
+  ShieldCheck,
+  ShieldAlert,
 } from 'lucide-react';
 import { TeacherSettings } from '../types';
+import { rollbackToSafetyBackup } from '../db/sqlite';
 import {
-  exportSqliteBinary,
-  exportCompleteBackupArchive,
-  restoreCompleteBackup,
-  getDatabaseIntegrityStatus,
-  rollbackToSafetyBackup,
-  forcePersistDatabase,
-  getPermanentStorageStatus,
-  linkNewDeviceFile,
-  linkExistingDeviceFile,
-  requestDeviceFilePermission,
-  unlinkDeviceFile,
-  type PermanentStorageStatus,
-} from '../db/sqlite';
-import { saveExportedFile } from '../services/exportFolderService';
+  getExportFolderState,
+  loadPersistedDirHandle,
+  pickExportDirectory,
+  saveExportedFile,
+} from '../services/exportFolderService';
+import { isCapacitorNativeApp } from '../services/nativeStorage';
+import {
+  FULL_BACKUP_FILE_NAME,
+  WEB_PREVIEW_BACKUP_NOTICE,
+  createVerifiedFullDatabaseBackup,
+  formatStorageBytes,
+  getLastSuccessfulBackupRecord,
+  getLatestBackupAttemptRecord,
+  getStoragePreferences,
+  inspectBackupFileBeforeRestore,
+  inspectSafFolderBackup,
+  isBackupOperationInProgress,
+  listSafFolderBackups,
+  lookupTrustedBackupChecksum,
+  recordBackupExecutionLog,
+  restoreSafFolderStagedBackup,
+  restoreVerifiedFullDatabaseBackup,
+  saveStoragePreferences,
+  saveVerifiedBackupToChosenSafFolder,
+  type BackupHistoryEntry,
+  type StoragePreferences,
+} from '../services/storageManagerService';
+import {
+  BACKUP_FREQUENCY_LABELS,
+  cleanupNativeStagedRestoreFile,
+  getBackupScheduleSettings,
+  getNativeBackupSchedulerStatus,
+  pickSafBackupFolder,
+  saveBackupScheduleFrequency,
+  type BackupFrequency,
+  type BackupScheduleSettings,
+  type SafBackupFileItem,
+} from '../services/backupSchedulerService';
 import { sound } from '../services/soundService';
-import { ExportFolderControl } from './common/ExportFolderControl';
 
 interface BackupSettingsViewProps {
   teacher: TeacherSettings;
   onSettingsUpdated: () => void;
+  onBackupFolderChanged?: (prefs: StoragePreferences) => void;
+}
+
+function formatArabicDate(raw?: string | null): string {
+  if (!raw) return 'لا يوجد بعد';
+  const parsed = new Date(raw.includes('T') ? raw : raw.replace(' ', 'T'));
+  if (Number.isNaN(parsed.getTime())) return raw;
+  return parsed.toLocaleString('ar-EG');
+}
+
+function formatSchedulerStateLabel(
+  isNative: boolean,
+  schedule: BackupScheduleSettings,
+  prefs: StoragePreferences | null,
+  nativeState?: { supported: boolean; scheduled: boolean; state?: string; missedState?: string }
+): string {
+  if (!isNative) {
+    return schedule.enabled && schedule.frequency !== 'disabled'
+      ? 'غير مفعّل في معاينة الويب (يتطلب تطبيق Android APK)'
+      : 'متوقف — الجدولة التلقائية تتطلب تطبيق Android APK';
+  }
+  if (!schedule.enabled || schedule.frequency === 'disabled') {
+    return 'متوقف';
+  }
+  if (!prefs?.backupFolderUri || !prefs.backupFolderPermissionOk) {
+    return 'موقوف مؤقتاً — يتطلب إعادة اختيار مجلد النسخ الاحتياطي';
+  }
+  if (nativeState?.missedState === 'RUNNING' || nativeState?.state === 'RUNNING') {
+    return 'قيد التنفيذ حالياً';
+  }
+  if (nativeState?.missedState === 'ENQUEUED') {
+    return 'بانتظار تنفيذ نسخة متأخرة (تعويض)';
+  }
+  if (nativeState?.scheduled && nativeState?.state === 'ENQUEUED') {
+    return `مجدول في الخلفية (${BACKUP_FREQUENCY_LABELS[schedule.frequency]})`;
+  }
+  if (nativeState?.scheduled) {
+    return `نشط (${nativeState.state || 'ENQUEUED'})`;
+  }
+  return 'يتطلب مزامنة الجدولة';
 }
 
 export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
   onSettingsUpdated,
+  onBackupFolderChanged,
 }) => {
-  const [integrityStatus, setIntegrityStatus] = useState<any>(null);
-  const [checkingIntegrity, setCheckingIntegrity] = useState(false);
+  const isNative = isCapacitorNativeApp();
+
   const [exporting, setExporting] = useState(false);
+  const [changingFolder, setChangingFolder] = useState(false);
   const [restoring, setRestoring] = useState(false);
   const [restoreMessage, setRestoreMessage] = useState<string | null>(null);
   const [restoreError, setRestoreError] = useState<string | null>(null);
+  const [storagePrefs, setStoragePrefs] = useState<StoragePreferences | null>(null);
+  const [webBrowserFolderName, setWebBrowserFolderName] = useState<string | null>(() =>
+    isNative ? null : getExportFolderState().folderName
+  );
+  const [lastSuccess, setLastSuccess] = useState<BackupHistoryEntry | null>(null);
+  const [lastAttempt, setLastAttempt] = useState<BackupHistoryEntry | null>(null);
+  const [nativeScheduler, setNativeScheduler] = useState<{
+    supported: boolean;
+    scheduled: boolean;
+    state?: string;
+    missedState?: string;
+  }>({ supported: false, scheduled: false });
 
-  // Backup Password
-  const [backupPassword, setBackupPassword] = useState('');
-  const [restorePasswordInput, setRestorePasswordInput] = useState('');
+  const [schedule, setSchedule] = useState<BackupScheduleSettings>({
+    enabled: false,
+    frequency: 'disabled',
+    lastBackupAt: null,
+    nextBackupAt: null,
+    lastBackupStatus: null,
+    lastBackupError: null,
+    backupSchemaVersion: null,
+    updatedAt: null,
+  });
+  const [savingSchedule, setSavingSchedule] = useState(false);
 
-  const [storageStatus, setStorageStatus] = useState<PermanentStorageStatus | null>(null);
-  const [linkingFile, setLinkingFile] = useState(false);
+  // Android SAF folder backup discovery & staged restore state
+  const [safBackups, setSafBackups] = useState<SafBackupFileItem[]>([]);
+  const [loadingSafBackups, setLoadingSafBackups] = useState(false);
+  const [safBackupsError, setSafBackupsError] = useState<string | null>(null);
+  const [safListLoaded, setSafListLoaded] = useState(false);
+  const pendingSafStagedPathRef = useRef<string | null>(null);
 
   // In-app notice & confirmation modal (replaces native alert/confirm)
   const [notice, setNotice] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
@@ -67,6 +151,7 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
     confirmLabel: string;
     danger?: boolean;
     onConfirm: () => Promise<void> | void;
+    onCancel?: () => Promise<void> | void;
   } | null>(null);
 
   const showNotice = (text: string, type: 'success' | 'error' = 'success') => {
@@ -78,202 +163,561 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const checkIntegrity = async (withVisualSpin = false) => {
-    try {
-      setCheckingIntegrity(true);
-      const minSpinDelay = withVisualSpin
-        ? new Promise<void>((resolve) => window.setTimeout(resolve, 750))
-        : Promise.resolve();
-      const [res, sStatus] = await Promise.all([
-        getDatabaseIntegrityStatus(),
-        getPermanentStorageStatus(),
-        minSpinDelay,
-      ]);
-      setIntegrityStatus(res);
-      setStorageStatus(sStatus);
-      if (withVisualSpin) {
-        showNotice('تم فحص وتحديث حالة قاعدة البيانات بنجاح.');
-      }
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setCheckingIntegrity(false);
-    }
-  };
-
   useEffect(() => {
-    checkIntegrity();
+    return () => {
+      const leftover = pendingSafStagedPathRef.current;
+      if (leftover) {
+        pendingSafStagedPathRef.current = null;
+        void cleanupNativeStagedRestoreFile(leftover);
+      }
+    };
   }, []);
 
-  const handleLinkNewDeviceFile = async () => {
-    try {
-      setLinkingFile(true);
-      const res = await linkNewDeviceFile();
-      await checkIntegrity();
-      sound.playEvent('save_files');
-      showNotice(
-        `تم ربط وحفظ ملف قاعدة البيانات الدائم على جهازك (${res.fileName}) — سيتم حفظ كل تعديل تلقائياً بداخله.`
-      );
-    } catch (err: any) {
-      if (err?.name !== 'AbortError') {
-        showNotice(err?.message || 'تعذر ربط الملف على الجهاز', 'error');
-      }
-    } finally {
-      setLinkingFile(false);
-    }
-  };
-
-  const handleLinkExistingDeviceFile = async () => {
-    try {
-      setLinkingFile(true);
-      const res = await linkExistingDeviceFile(true);
-      await checkIntegrity();
-      onSettingsUpdated();
-      sound.playEvent('save_files');
-      showNotice(
-        res.loadedFromDisk
-          ? `تم فتح واستعادة قاعدة البيانات الدائمة من الملف "${res.fileName}" وربطه للمزامنة التلقائية المستمرة.`
-          : `تم ربط الملف "${res.fileName}" وحفظ البيانات الحالية فيه تلقائياً.`
-      );
-    } catch (err: any) {
-      if (err?.name !== 'AbortError') {
-        showNotice(err?.message || 'تعذر فتح الملف من الجهاز', 'error');
-      }
-    } finally {
-      setLinkingFile(false);
-    }
-  };
-
-  const handleReconnectDeviceFile = async () => {
-    const granted = await requestDeviceFilePermission();
-    await checkIntegrity();
-    if (granted) {
-      sound.playEvent('save_files');
-      showNotice('تم تفعيل الكتابة التلقائية المباشرة في ملف الجهاز بنجاح.');
-    }
-  };
-
-  const handleUnlinkDeviceFile = () => {
-    setConfirmModal({
-      title: 'فك ارتباط ملف المزامنة المباشرة',
-      message: 'هل تريد فك ارتباط ملف المزامنة المباشرة على الجهاز؟ ستظل كافة بياناتك محفوظة في قاعدة البيانات الدائمة على الجهاز.',
-      confirmLabel: 'فك الارتباط',
-      danger: true,
-      onConfirm: async () => {
-        await unlinkDeviceFile();
-        await checkIntegrity();
-        showNotice('تم فك ارتباط الملف المباشر مع بقاء قاعدة البيانات الدائمة نشطة.');
-      },
-    });
-  };
-
-  const handleForceSyncAll = async () => {
-    try {
-      setCheckingIntegrity(true);
-      const minSpinDelay = new Promise<void>((resolve) => window.setTimeout(resolve, 750));
-      const [, [res, sStatus]] = await Promise.all([
-        forcePersistDatabase(),
-        Promise.all([getDatabaseIntegrityStatus(), getPermanentStorageStatus()]),
-        minSpinDelay,
+  const loadBackupMeta = useCallback(async () => {
+    const [loadedSchedule, loadedPrefs, loadedSuccess, loadedAttempt, loadedNative, loadedWebDir] =
+      await Promise.all([
+        getBackupScheduleSettings().catch(() => null),
+        getStoragePreferences().catch(() => null),
+        getLastSuccessfulBackupRecord().catch(() => null),
+        getLatestBackupAttemptRecord().catch(() => null),
+        isNative ? getNativeBackupSchedulerStatus().catch(() => null) : Promise.resolve(null),
+        !isNative ? loadPersistedDirHandle().catch(() => null) : Promise.resolve(null),
       ]);
-      setIntegrityStatus(res);
-      setStorageStatus(sStatus);
-      sound.playEvent('backup');
-      showNotice('تم حفظ ومزامنة كافة البيانات بنجاح على ملفات التخزين الدائمة.');
+    if (loadedSchedule) setSchedule(loadedSchedule);
+    if (loadedPrefs) setStoragePrefs(loadedPrefs);
+    setLastSuccess(loadedSuccess);
+    setLastAttempt(loadedAttempt);
+    if (loadedNative) setNativeScheduler(loadedNative);
+    if (!isNative) setWebBrowserFolderName(loadedWebDir?.name || null);
+  }, [isNative]);
+
+  useEffect(() => {
+    void loadBackupMeta();
+  }, [loadBackupMeta]);
+
+  const handleFrequencyChange = async (nextFrequency: BackupFrequency) => {
+    try {
+      setSavingSchedule(true);
+      const result = await saveBackupScheduleFrequency(nextFrequency);
+      setSchedule(result.settings);
+      await loadBackupMeta();
+      if (!isNative) {
+        showNotice(
+          nextFrequency === 'disabled'
+            ? 'تم حفظ إيقاف النسخ الدوري في قاعدة البيانات.'
+            : `تم حفظ التفضيل (${BACKUP_FREQUENCY_LABELS[nextFrequency]}) فقط — النسخ التلقائي في الخلفية غير مفعّل في معاينة الويب ويتطلب تثبيت تطبيق Android (APK).`
+        );
+      } else if (result.nativeNote && nextFrequency !== 'disabled' && !result.nativeScheduled) {
+        showNotice(result.nativeNote, 'error');
+      } else {
+        showNotice(
+          nextFrequency === 'disabled'
+            ? 'تم إيقاف النسخ الاحتياطي الدوري.'
+            : `تم تفعيل النسخ الاحتياطي الدوري (${BACKUP_FREQUENCY_LABELS[nextFrequency]}).`
+        );
+      }
     } catch (err: any) {
-      showNotice('خطأ أثناء المزامنة: ' + (err?.message || 'حاول ثانية'), 'error');
+      showNotice(err?.message || 'تعذر حفظ إعداد النسخ الدوري.', 'error');
     } finally {
-      setCheckingIntegrity(false);
+      setSavingSchedule(false);
     }
   };
 
-  // 1. Export Real SQLite Database (.db binary) inside user-selected folder
+  const handleChangeBackupFolder = async () => {
+    try {
+      setChangingFolder(true);
+      setRestoreError(null);
+      setRestoreMessage(null);
+
+      if (isNative) {
+        const res = await pickSafBackupFolder();
+        if (!res.granted || !res.uri) {
+          const msg =
+            res.error ||
+            (res.cancelled
+              ? 'تم إلغاء تغيير مجلد النسخ الاحتياطي — بقي المجلد السابق كما هو.'
+              : 'تعذر التحقق من صلاحية الكتابة والقراءة في المجلد الجديد.');
+          showNotice(msg, 'error');
+          return;
+        }
+        const nowIso = new Date().toISOString();
+        const updated = await saveStoragePreferences({
+          setupCompleted: true,
+          storageMode: 'internal_with_backup_folder',
+          backupFolderUri: res.uri,
+          backupFolderLabel: res.label || 'مجلد النسخ الاحتياطي',
+          backupFolderVerified: true,
+          backupFolderPermissionOk: true,
+          backupFolderLastCheckedAt: nowIso,
+          backupFolderError: null,
+          setupCompletedAt: storagePrefs?.setupCompletedAt || nowIso,
+        });
+        setStoragePrefs(updated);
+        onBackupFolderChanged?.(updated);
+        await loadBackupMeta();
+        showNotice(`تم اعتماد مجلد النسخ الاحتياطي الجديد: ${updated.backupFolderLabel}`);
+        return;
+      }
+
+      // Web Preview: keep browser directory handle strictly in exportFolderService IndexedDB.
+      // NEVER overwrite Android SQLite `app_storage_preferences` with a browser handle label.
+      const webPick = await pickExportDirectory();
+      if (webPick.status === 'ok') {
+        setWebBrowserFolderName(webPick.folderName);
+        showNotice(
+          `تم تحديد مجلد تصدير للمتصفح فقط: ${webPick.folderName} (النسخ الخارجي التلقائي يتطلب تطبيق Android APK)`
+        );
+      } else if (webPick.status !== 'cancelled') {
+        showNotice(webPick.reason, 'error');
+      }
+    } catch (err: any) {
+      showNotice(err?.message || 'تعذر تغيير مجلد النسخ الاحتياطي.', 'error');
+    } finally {
+      setChangingFolder(false);
+    }
+  };
+
+  // 1. Export Single Verified Full SQLite Database (Al-Edara-Full-Backup.db)
   const handleExportSqliteDb = async () => {
+    const startedAtIso = new Date().toISOString();
+    let verifiedBackup: Awaited<ReturnType<typeof createVerifiedFullDatabaseBackup>> | null = null;
     try {
       setExporting(true);
-      const bytes = await exportSqliteBinary();
-      const dateStr = new Date().toISOString().slice(0, 10);
-      const filename = `Al_Edara_Backup_${dateStr}.db`;
+      setRestoreError(null);
+      setRestoreMessage(null);
 
-      const blob = new Blob([bytes as any], { type: 'application/x-sqlite3' });
-      const res = await saveExportedFile(blob, filename);
+      // Fail honestly before writing if Android SAF folder is missing or permission revoked
+      if (isNative) {
+        const currentPrefs = await getStoragePreferences();
+        if (!currentPrefs.backupFolderUri || !currentPrefs.backupFolderUri.startsWith('content://')) {
+          const msg = 'لم يتم اختيار مجلد دائم للنسخ الاحتياطي بعد. اضغط «تغيير مجلد النسخ الاحتياطي» أولاً.';
+          await recordBackupExecutionLog({
+            backupType: 'manual',
+            frequency: schedule.enabled ? schedule.frequency : 'disabled',
+            fileName: FULL_BACKUP_FILE_NAME,
+            fileSize: 0,
+            recordCount: 0,
+            backupStatus: 'failed',
+            verificationStatus: 'failed',
+            storageDestination: 'saf_missing',
+            errorMessage: msg,
+            startedAt: startedAtIso,
+          }).catch(() => {});
+          await loadBackupMeta();
+          setRestoreError(msg);
+          showNotice(msg, 'error');
+          return;
+        }
+      }
+
+      verifiedBackup = await createVerifiedFullDatabaseBackup(FULL_BACKUP_FILE_NAME, {
+        backupType: 'manual',
+        frequency: schedule.enabled ? schedule.frequency : 'disabled',
+        deferHistoryLog: true,
+      });
+      const sizeText = formatStorageBytes(verifiedBackup.sizeBytes);
+
+      if (isNative) {
+        const currentPrefs = await getStoragePreferences();
+        const safResult = await saveVerifiedBackupToChosenSafFolder(
+          verifiedBackup,
+          currentPrefs.backupFolderUri!
+        );
+
+        if (!safResult.success) {
+          const errMsg =
+            safResult.error ||
+            'فشل حفظ النسخة الاحتياطية داخل المجلد المختار؛ بقيت النسخة السابقة كما هي.';
+          await recordBackupExecutionLog({
+            backupType: 'manual',
+            frequency: schedule.enabled ? schedule.frequency : 'disabled',
+            fileName: verifiedBackup.fileName,
+            fileSize: verifiedBackup.sizeBytes,
+            recordCount: verifiedBackup.totalRecords,
+            expectedRecordCount: verifiedBackup.expectedRecordCount,
+            checksum: verifiedBackup.checksum,
+            schemaVersion: verifiedBackup.schemaVersion,
+            backupStatus: 'failed',
+            verificationStatus: 'failed',
+            storageDestination: safResult.permissionLost ? 'saf_permission_lost' : 'saf_folder',
+            errorMessage: errMsg,
+            startedAt: verifiedBackup.startedAtIso,
+          }).catch(() => {});
+          const refreshedPrefs = await getStoragePreferences().catch(() => null);
+          if (refreshedPrefs) {
+            setStoragePrefs(refreshedPrefs);
+            if (safResult.permissionLost) {
+              onBackupFolderChanged?.(refreshedPrefs);
+            }
+          }
+          await loadBackupMeta();
+          setRestoreError(errMsg);
+          showNotice(errMsg, 'error');
+          return;
+        }
+
+        const completedAtIso = new Date().toISOString();
+        await recordBackupExecutionLog({
+          backupType: 'manual',
+          frequency: schedule.enabled ? schedule.frequency : 'disabled',
+          fileName: safResult.displayName || verifiedBackup.fileName,
+          fileSize: safResult.bytesWritten ?? verifiedBackup.sizeBytes,
+          recordCount: verifiedBackup.totalRecords,
+          expectedRecordCount: verifiedBackup.expectedRecordCount,
+          checksum: safResult.checksum || verifiedBackup.checksum,
+          schemaVersion: verifiedBackup.schemaVersion,
+          backupStatus: 'success',
+          verificationStatus: 'verified',
+          storageDestination: `saf:${safResult.folderLabel || currentPrefs.backupFolderLabel || 'folder'}`,
+          startedAt: verifiedBackup.startedAtIso,
+          completedAt: completedAtIso,
+        }).catch(() => {});
+        await loadBackupMeta();
+        sound.playEvent('backup');
+        const msg = `تم حفظ والتحقق من النسخة الكاملة (${safResult.displayName || verifiedBackup.fileName} · ${sizeText} · ${verifiedBackup.totalRecords} سجل) داخل مجلد "${safResult.folderLabel || currentPrefs.backupFolderLabel}".`;
+        setRestoreMessage(msg);
+        showNotice(msg, 'success');
+        return;
+      }
+
+      const blob = new Blob([verifiedBackup.bytes as any], { type: 'application/x-sqlite3' });
+      const res = await saveExportedFile(blob, verifiedBackup.fileName);
       if (res.cancelled) return;
 
-      await checkIntegrity();
+      const completedAtIso = new Date().toISOString();
+      await recordBackupExecutionLog({
+        backupType: 'manual',
+        frequency: schedule.enabled ? schedule.frequency : 'disabled',
+        fileName: verifiedBackup.fileName,
+        fileSize: verifiedBackup.sizeBytes,
+        recordCount: verifiedBackup.totalRecords,
+        expectedRecordCount: verifiedBackup.expectedRecordCount,
+        checksum: verifiedBackup.checksum,
+        schemaVersion: verifiedBackup.schemaVersion,
+        backupStatus: 'success',
+        verificationStatus: 'verified',
+        storageDestination: res.folderName ? 'browser_folder' : 'browser_download',
+        startedAt: verifiedBackup.startedAtIso,
+        completedAt: completedAtIso,
+      }).catch(() => {});
+      await loadBackupMeta();
+
       sound.playEvent('backup');
-      showNotice(
-        res.folderName
-          ? `تم تصدير قاعدة بيانات SQLite (${filename}) بحجم ${(bytes.length / 1024).toFixed(1)} كيلوبايت داخل مجلد "${res.folderName}" بنجاح.`
-          : `تم تصدير قاعدة بيانات SQLite (${filename}) بحجم ${(bytes.length / 1024).toFixed(1)} كيلوبايت بنجاح.`
-      );
+      const webMsg = res.folderName
+        ? `تم حفظ والتحقق من النسخة الكاملة (${verifiedBackup.fileName} · ${sizeText} · ${verifiedBackup.totalRecords} سجل) داخل مجلد "${res.folderName}".`
+        : `تم تجهيز وتنزيل النسخة الكاملة (${verifiedBackup.fileName} · ${sizeText} · ${verifiedBackup.totalRecords} سجل).`;
+      setRestoreMessage(webMsg);
+      showNotice(webMsg);
     } catch (err: any) {
-      showNotice('خطأ أثناء تصدير ملف SQLite: ' + err.message, 'error');
+      const errMsg = err?.message || 'حاول ثانية';
+      await recordBackupExecutionLog({
+        backupType: 'manual',
+        frequency: schedule.enabled ? schedule.frequency : 'disabled',
+        fileName: FULL_BACKUP_FILE_NAME,
+        fileSize: verifiedBackup?.sizeBytes || 0,
+        recordCount: verifiedBackup?.totalRecords || 0,
+        expectedRecordCount: verifiedBackup?.expectedRecordCount ?? null,
+        checksum: verifiedBackup?.checksum ?? null,
+        schemaVersion: verifiedBackup?.schemaVersion ?? null,
+        backupStatus: 'failed',
+        verificationStatus: verifiedBackup ? 'verified' : 'failed',
+        storageDestination: 'none',
+        errorMessage: errMsg,
+        startedAt: verifiedBackup?.startedAtIso || startedAtIso,
+      }).catch(() => {});
+      await loadBackupMeta();
+      const errText = 'فشل إنشاء النسخة الاحتياطية الكاملة: ' + errMsg;
+      setRestoreError(errText);
+      showNotice(errText, 'error');
     } finally {
       setExporting(false);
     }
   };
 
-  // 2. Export Encrypted / Complete JSON Backup Archive inside user-selected folder
-  const handleExportJsonArchive = async () => {
+  // Format shared restore inspection details including checksum & trust distinction
+  const formatInspectionModalDetails = (
+    inspection: Awaited<ReturnType<typeof inspectBackupFileBeforeRestore>>,
+    sourceLabel: string
+  ): string => {
+    const checksumLine =
+      inspection.checksumStatus === 'verified'
+        ? 'فحص البصمة (Checksum): متطابق مع آخر نسخة موثوقة محفوظة.'
+        : inspection.checksumStatus === 'mismatch'
+        ? 'فحص البصمة (Checksum): غير متطابق!'
+        : 'فحص البصمة (Checksum): غير متاح مرجعياً لهذا الملف (سيُعتمد فحص بنية SQLite والعلاقات فقط).';
+    const olderLine = inspection.isOlderBackup
+      ? `تنبيه إصدار أقدم: هذه النسخة من المخطط v${inspection.schemaVersion ?? 'قديم'} — بالمتابعة أنت تؤكد استبدال البيانات الحالية بها.`
+      : '';
+    const countsLine =
+      inspection.totalRecords > 0
+        ? `التفاصيل: ${inspection.studentCount} طالب، ${inspection.groupCount} مجموعة، ${inspection.centerCount} سنتر، ${inspection.attendanceCount} حضور، ${inspection.paymentCount} مدفوعات، ${inspection.examCount} امتحان، ${inspection.employeeCount} موظف، ${inspection.payrollCount} مسير راتب.`
+        : '';
+
+    return [
+      `المصدر: ${sourceLabel}`,
+      inspection.summaryText,
+      countsLine,
+      checksumLine,
+      olderLine,
+      ...inspection.warnings,
+      inspection.trustNote,
+      'تحذير: ستستبدل عملية الاستعادة البيانات الحالية بالكامل ببيانات هذه النسخة (بعد حفظ نسخة أمان موثقة للوضع الحالي).',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+  };
+
+  // 2A. Restore directly from the selected Android SAF folder (streaming to native staging, zero Base64)
+  const stageAndConfirmSafBackup = async (targetFile: SafBackupFileItem, folderUri: string) => {
+    if (pendingSafStagedPathRef.current) {
+      const oldPath = pendingSafStagedPathRef.current;
+      pendingSafStagedPathRef.current = null;
+      await cleanupNativeStagedRestoreFile(oldPath);
+    }
+
+    setRestoring(true);
+    setRestoreError(null);
+    setRestoreMessage(null);
     try {
-      setExporting(true);
-      const jsonStr = await exportCompleteBackupArchive(backupPassword || undefined);
-      const dateStr = new Date().toISOString().slice(0, 10);
-      const filename = `Al_Edara_Archive_${dateStr}.json`;
+      const inspection = await inspectSafFolderBackup({
+        folderUri,
+        documentUri: targetFile.documentUri,
+        fileName: targetFile.displayName,
+        sizeBytes: targetFile.sizeBytes,
+      });
 
-      const blob = new Blob([jsonStr], { type: 'application/json' });
-      const res = await saveExportedFile(blob, filename);
-      if (res.cancelled) return;
+      const stagedPath = inspection.stagedRelativePath;
+      if (!stagedPath) {
+        throw new Error('تعذر تجهيز ملف النسخة الاحتياطية داخل المساحة المؤقتة الآمنة.');
+      }
+      pendingSafStagedPathRef.current = stagedPath;
+      setRestoring(false);
 
-      await checkIntegrity();
-      sound.playEvent('backup');
-      showNotice(
-        res.folderName
-          ? `تم تصدير الأرشيف الاحتياطي الشامل (${filename}) ${backupPassword ? 'مشفراً بكلمة مرور' : 'بدون تشفير'} داخل مجلد "${res.folderName}".`
-          : `تم تصدير الأرشيف الاحتياطي الشامل (${filename}) ${backupPassword ? 'مشفراً بكلمة مرور' : 'بدون تشفير'}.`
-      );
+      const expectedChecksum =
+        inspection.checksumStatus === 'verified' ? inspection.checksum ?? null : null;
+
+      setConfirmModal({
+        title: `تأكيد استعادة من مجلد SAF (${targetFile.displayName})`,
+        message: formatInspectionModalDetails(inspection, 'مجلد النسخ الاحتياطي المحدد (SAF)'),
+        confirmLabel: inspection.isOlderBackup
+          ? 'أؤكد استعادة هذه النسخة الأقدم الآن'
+          : 'تأكيد الاستبدال والاستعادة الآن',
+        danger: true,
+        onCancel: async () => {
+          if (pendingSafStagedPathRef.current === stagedPath) {
+            pendingSafStagedPathRef.current = null;
+          }
+          await cleanupNativeStagedRestoreFile(stagedPath);
+        },
+        onConfirm: async () => {
+          if (pendingSafStagedPathRef.current === stagedPath) {
+            pendingSafStagedPathRef.current = null;
+          }
+          try {
+            setRestoring(true);
+            setRestoreError(null);
+            setRestoreMessage(null);
+
+            const res = await restoreSafFolderStagedBackup(stagedPath, {
+              expectedChecksum,
+              confirmOlderBackup: inspection.isOlderBackup,
+            });
+            setRestoreMessage(res.message);
+            await loadBackupMeta();
+            onSettingsUpdated();
+            sound.playEvent('backup');
+            showNotice('تمت استعادة قاعدة البيانات من مجلد SAF وفحص سلامتها وحفظها بشكل دائم.');
+          } catch (err: any) {
+            const msg =
+              err?.message || 'فشلت الاستعادة من مجلد SAF؛ تم الحفاظ على البيانات السابقة.';
+            setRestoreError(msg);
+            showNotice(msg, 'error');
+          } finally {
+            setRestoring(false);
+          }
+        },
+      });
     } catch (err: any) {
-      showNotice('خطأ في تصدير الأرشيف: ' + err.message, 'error');
-    } finally {
-      setExporting(false);
+      setRestoring(false);
+      const msg =
+        err?.message || 'تعذر قراءة أو التحقق من النسخة داخل مجلد SAF؛ لم يُمسّ أي سجل حالي.';
+      setRestoreError(msg);
+      showNotice(msg, 'error');
+      const refreshedPrefs = await getStoragePreferences().catch(() => null);
+      if (refreshedPrefs) {
+        setStoragePrefs(refreshedPrefs);
+        if (!refreshedPrefs.backupFolderPermissionOk) {
+          onBackupFolderChanged?.(refreshedPrefs);
+        }
+      }
     }
   };
 
-  // 3. Restore Selected Backup File
+  const handleLoadAndRestoreFromSafFolder = async () => {
+    if (isBackupOperationInProgress()) {
+      showNotice('توجد عملية نسخ احتياطي أو استعادة قيد التنفيذ حالياً. يرجى الانتظار.', 'error');
+      return;
+    }
+    if (!isNative) {
+      showNotice('الاستعادة المباشرة من مجلد SAF متاحة داخل تطبيق Android (APK) فقط.', 'error');
+      return;
+    }
+    const folderUri = storagePrefs?.backupFolderUri;
+    if (!folderUri || !folderUri.startsWith('content://')) {
+      const msg = 'لم يتم اختيار مجلد SAF للنسخ الاحتياطي بعد. اضغط «تغيير مجلد النسخ الاحتياطي» أولاً.';
+      setRestoreError(msg);
+      showNotice(msg, 'error');
+      return;
+    }
+
+    setLoadingSafBackups(true);
+    setSafBackupsError(null);
+    setRestoreError(null);
+    setRestoreMessage(null);
+    try {
+      const listRes = await listSafFolderBackups(folderUri);
+      setSafListLoaded(true);
+      if (!listRes.success) {
+        const msg =
+          listRes.error || 'تعذر قراءة قائمة النسخ داخل مجلد النسخ الاحتياطي المحدد.';
+        setSafBackups([]);
+        setSafBackupsError(msg);
+        setRestoreError(msg);
+        showNotice(msg, 'error');
+        if (listRes.permissionLost) {
+          const refreshedPrefs = await getStoragePreferences().catch(() => null);
+          if (refreshedPrefs) {
+            setStoragePrefs(refreshedPrefs);
+            onBackupFolderChanged?.(refreshedPrefs);
+          }
+        }
+        return;
+      }
+
+      setSafBackups(listRes.files);
+      if (listRes.files.length === 0) {
+        const msg = 'لا توجد ملفات نسخ احتياطية صالحة (.db / .sqlite) داخل المجلد المحدد.';
+        setSafBackupsError(msg);
+        showNotice(msg, 'error');
+        return;
+      }
+
+      // If single main file exists and is the only entry, inspect it immediately for confirmation
+      const mainBackup =
+        listRes.files.find((f) => f.displayName === FULL_BACKUP_FILE_NAME) || listRes.files[0];
+      if (listRes.files.length === 1 && mainBackup) {
+        await stageAndConfirmSafBackup(mainBackup, folderUri);
+      }
+    } catch (err: any) {
+      const msg = err?.message || 'تعذر استعراض النسخ الاحتياطية داخل مجلد SAF.';
+      setSafBackupsError(msg);
+      setRestoreError(msg);
+      showNotice(msg, 'error');
+    } finally {
+      setLoadingSafBackups(false);
+    }
+  };
+
+  // 2B. Inspect & Restore Manually Picked External File (separate from SAF folder restore)
   const handleFileSelectedForRestore = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     e.target.value = '';
 
+    if (isBackupOperationInProgress()) {
+      showNotice('توجد عملية نسخ احتياطي أو استعادة قيد التنفيذ حالياً. يرجى الانتظار.', 'error');
+      return;
+    }
+
+    setRestoreError(null);
+    setRestoreMessage(null);
+
+    try {
+      setRestoring(true);
+      const isJson = file.name.toLowerCase().endsWith('.json');
+      const content: string | Uint8Array = isJson
+        ? await file.text()
+        : new Uint8Array(await file.arrayBuffer());
+
+      const trustedChecksum = isJson
+        ? null
+        : await lookupTrustedBackupChecksum(file.name, file.size);
+
+      // Validate file BEFORE showing confirmation or touching active database
+      const inspection = await inspectBackupFileBeforeRestore(content, undefined, {
+        expectedChecksum: trustedChecksum,
+      });
+      setRestoring(false);
+
+      const verifiedChecksum =
+        inspection.checksumStatus === 'verified' ? inspection.checksum ?? null : null;
+
+      setConfirmModal({
+        title: `تأكيد استعادة ملف خارجي (${file.name})`,
+        message: formatInspectionModalDetails(inspection, 'ملف خارجي تم اختياره يدوياً'),
+        confirmLabel: inspection.isOlderBackup
+          ? 'أؤكد استعادة هذه النسخة الأقدم الآن'
+          : 'تأكيد الاستبدال والاستعادة الآن',
+        danger: true,
+        onConfirm: async () => {
+          try {
+            setRestoring(true);
+            setRestoreError(null);
+            setRestoreMessage(null);
+
+            const res = await restoreVerifiedFullDatabaseBackup(content, undefined, {
+              expectedChecksum: verifiedChecksum,
+              confirmOlderBackup: inspection.isOlderBackup,
+            });
+            setRestoreMessage(res.message);
+            await loadBackupMeta();
+            onSettingsUpdated();
+            sound.playEvent('backup');
+            showNotice('تمت استعادة قاعدة البيانات الكاملة وفحص سلامتها وحفظها بشكل دائم.');
+          } catch (err: any) {
+            const msg = err?.message || 'فشلت عملية استعادة النسخة الاحتياطية؛ لم تُستبدل البيانات السابقة.';
+            setRestoreError(msg);
+            showNotice(msg, 'error');
+          } finally {
+            setRestoring(false);
+          }
+        },
+      });
+    } catch (err: any) {
+      setRestoring(false);
+      const msg = err?.message || 'الملف المختار غير صالح أو تالف ولم يُجرَ أي تعديل على البيانات الحالية.';
+      setRestoreError(msg);
+      showNotice(msg, 'error');
+    }
+  };
+
+  // Rollback to safety pre-restore backup
+  const handleRollback = () => {
+    if (isBackupOperationInProgress()) {
+      showNotice('توجد عملية نسخ احتياطي أو استعادة قيد التنفيذ حالياً. يرجى الانتظار.', 'error');
+      return;
+    }
     setConfirmModal({
-      title: 'تأكيد استعادة النسخة الاحتياطية',
-      message: `هل أنت متأكد من استعادة النسخة الاحتياطية من الملف "${file.name}"؟ سيقوم النظام بأخذ نسخة أمان تلقائية للبيانات الحالية قبل الاستبدال.`,
-      confirmLabel: 'استعادة الآن',
+      title: 'استرجاع نسخة الأمان السابقة',
+      message: 'هل تريد التراجع واستعادة نسخة الأمان التي تم حفظها تلقائياً قبل آخر عملية استعادة؟',
+      confirmLabel: 'استرجاع نسخة الأمان',
       danger: false,
       onConfirm: async () => {
         try {
           setRestoring(true);
-          setRestoreError(null);
-          setRestoreMessage(null);
-
-          const isJson = file.name.endsWith('.json');
-          if (isJson) {
-            const text = await file.text();
-            const res = await restoreCompleteBackup(text, restorePasswordInput || undefined);
-            setRestoreMessage(res.message);
+          const ok = await rollbackToSafetyBackup();
+          if (ok) {
+            await loadBackupMeta();
+            onSettingsUpdated();
+            sound.playEvent('backup');
+            showNotice('تم التراجع واستعادة نسخة الأمان بنجاح!');
           } else {
-            const arrayBuffer = await file.arrayBuffer();
-            const bytes = new Uint8Array(arrayBuffer);
-            const res = await restoreCompleteBackup(bytes);
-            setRestoreMessage(res.message);
+            showNotice('لا توجد نسخة أمان سابقة مسجلة.', 'error');
           }
-
-          await checkIntegrity();
-          onSettingsUpdated();
-          sound.playEvent('backup');
-          showNotice('تمت استعادة النسخة الاحتياطية وحفظها بشكل دائم على الجهاز.');
         } catch (err: any) {
-          setRestoreError(err.message || 'فشلت عملية استعادة النسخة الاحتياطية');
+          const msg = err?.message || 'تعذر استرجاع نسخة الأمان (قد تكون تالفة أو غير مكتملة).';
+          setRestoreError(msg);
+          showNotice(msg, 'error');
         } finally {
           setRestoring(false);
         }
@@ -281,299 +725,25 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
     });
   };
 
-  // Rollback to safety pre-restore backup
-  const handleRollback = () => {
-    setConfirmModal({
-      title: 'استرجاع نسخة الأمان السابقة',
-      message: 'هل تريد التراجع واستعادة نسخة الأمان التي تم حفظها تلقائياً قبل آخر عملية استعادة؟',
-      confirmLabel: 'استرجاع نسخة الأمان',
-      danger: false,
-      onConfirm: async () => {
-        const ok = await rollbackToSafetyBackup();
-        if (ok) {
-          await checkIntegrity();
-          onSettingsUpdated();
-          sound.playEvent('backup');
-          showNotice('تم التراجع واستعادة نسخة الأمان بنجاح!');
-        } else {
-          showNotice('لا توجد نسخة أمان سابقة مسجلة.', 'error');
-        }
-      },
-    });
-  };
+  const folderOk = isNative
+    ? Boolean(storagePrefs?.backupFolderUri && storagePrefs?.backupFolderPermissionOk)
+    : false;
+  const folderLabel = isNative
+    ? storagePrefs?.backupFolderLabel || 'لم يتم اختيار مجلد بعد'
+    : webBrowserFolderName
+    ? `مجلد المتصفح فقط: ${webBrowserFolderName}`
+    : 'غير متاح في معاينة الويب (يتطلب تثبيت APK)';
+  const lastSuccessDate =
+    lastSuccess?.completedAt || lastSuccess?.createdAt || schedule.lastBackupAt;
+  const lastAttemptFailed =
+    lastAttempt?.backupStatus === 'failed' ||
+    (lastAttempt && lastAttempt.verificationStatus === 'failed');
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto px-4 sm:px-6 py-6 pb-24 lg:pb-12 text-right">
-      {/* Title */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white dark:bg-slate-900 p-5 rounded-3xl border border-slate-200 dark:border-slate-800 shadow-sm">
-        <div>
-          <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
-            <ShieldCheck className="w-6 h-6 text-teal-700" />
-            <span>النسخ الاحتياطي وإدارة قاعدة بيانات SQLite</span>
-          </h1>
-          <p className="text-xs text-slate-500 mt-1">
-            نظام قاعدة البيانات المحلية الدائمة، تصدير واستيراد ملفات .db، ونقل البيانات بين الهواتف
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => checkIntegrity(true)}
-            disabled={checkingIntegrity}
-            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200 text-xs font-bold transition active:scale-95 disabled:opacity-75"
-          >
-            <RefreshCw className={`w-4 h-4 ${checkingIntegrity ? 'animate-spin text-teal-600 dark:text-teal-400' : ''}`} />
-            <span>فحص سلامة قاعدة البيانات</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Database Integrity & Live Metrics */}
-      <div className="bg-gradient-to-r from-teal-800 to-teal-900 text-white p-6 rounded-3xl shadow-xl space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <div className="w-12 h-12 rounded-2xl bg-white/10 flex items-center justify-center shrink-0">
-              <Database className="w-6 h-6 text-teal-200" />
-            </div>
-            <div>
-              <span className="text-teal-200 text-xs font-semibold">حالة محرك قاعدة البيانات</span>
-              <h2 className="text-lg font-extrabold">محرك SQLite الحقيقي (مدمج محلياً 100%)</h2>
-              <p className="text-teal-100 text-xs mt-0.5">
-                {integrityStatus?.statusText || 'جاري الفحص...'}
-              </p>
-            </div>
-          </div>
-
-          <div className="text-left">
-            <span className="text-teal-200 text-xs">حجم ملف قاعدة البيانات على الهاتف:</span>
-            <div className="text-xl font-mono font-bold mt-0.5">
-              {integrityStatus ? `${(integrityStatus.sizeBytes / 1024).toFixed(1)} KB` : '—'}
-            </div>
-          </div>
-        </div>
-
-        {/* Counts Bar */}
-        <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 pt-3 border-t border-teal-700/50 text-center text-xs">
-          <div className="p-2 rounded-xl bg-white/5">
-            <span className="text-teal-200 text-[10px]">الطلاب</span>
-            <div className="font-extrabold text-sm">{integrityStatus?.studentCount ?? 0}</div>
-          </div>
-          <div className="p-2 rounded-xl bg-white/5">
-            <span className="text-teal-200 text-[10px]">السناتر</span>
-            <div className="font-extrabold text-sm">{integrityStatus?.centerCount ?? 0}</div>
-          </div>
-          <div className="p-2 rounded-xl bg-white/5">
-            <span className="text-teal-200 text-[10px]">المجموعات</span>
-            <div className="font-extrabold text-sm">{integrityStatus?.groupCount ?? 0}</div>
-          </div>
-          <div className="p-2 rounded-xl bg-white/5">
-            <span className="text-teal-200 text-[10px]">سجلات الحضور</span>
-            <div className="font-extrabold text-sm">{integrityStatus?.attendanceCount ?? 0}</div>
-          </div>
-          <div className="p-2 rounded-xl bg-white/5">
-            <span className="text-teal-200 text-[10px]">الإيصالات</span>
-            <div className="font-extrabold text-sm">{integrityStatus?.paymentCount ?? 0}</div>
-          </div>
-          <div className="p-2 rounded-xl bg-white/5">
-            <span className="text-teal-200 text-[10px]">الامتحانات</span>
-            <div className="font-extrabold text-sm">{integrityStatus?.examCount ?? 0}</div>
-          </div>
-        </div>
-      </div>
-
-      {/* SECTION 0: PERMANENT FILE STORAGE ON DEVICE */}
-      <div className="bg-white dark:bg-slate-900 rounded-3xl border border-emerald-200 dark:border-emerald-900/60 p-6 shadow-sm space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <div className="w-11 h-11 rounded-2xl bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 flex items-center justify-center shrink-0">
-              <HardDrive className="w-6 h-6" />
-            </div>
-            <div>
-              <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
-                التخزين الدائم على الجهاز الشخصي (حفظ فوري غير مؤقت)
-              </h3>
-              <p className="text-xs text-slate-500 mt-0.5">
-                {storageStatus?.nativeAndroid?.isNative
-                  ? 'جميع البيانات تُحفظ مباشرة في قاعدة بيانات SQLite الأصلية (WAL Mode) داخل ذاكرة تطبيق Android المحمية وتبقى بعد إغلاق التطبيق بالقوة أو إعادة تشغيل الهاتف.'
-                  : 'جميع البيانات تُحفظ فورياً ودائماً في ملفات الجهاز الشخصي (IndexedDB + OPFS + ملف القرص المحلي) ولا تُمسح عند إغلاق المتصفح أو إعادة التشغيل'}
-              </p>
-              {storageStatus?.lastSavedIso && (
-                <p className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 mt-1">
-                  آخر حفظ دائم على الجهاز:{' '}
-                  {new Date(storageStatus.lastSavedIso).toLocaleString('ar-EG')}
-                </p>
-              )}
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={handleForceSyncAll}
-            disabled={checkingIntegrity}
-            className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold shadow-xs transition active:scale-95 shrink-0"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${checkingIntegrity ? 'animate-spin' : ''}`} />
-            <span>{storageStatus?.nativeAndroid?.isNative ? 'تثبيت WAL ومزامنة الآن' : 'حفظ ومزامنة الآن'}</span>
-          </button>
-        </div>
-
-        {/* Active Storage Layers Grid */}
-        {storageStatus?.nativeAndroid?.isNative ? (
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-            <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-1">
-              <div className="flex items-center justify-between">
-                <span className="font-extrabold text-slate-800 dark:text-slate-200">
-                  SQLite الأصلية على Android
-                </span>
-                <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
-                  {storageStatus.nativeAndroid.exists ? 'WAL نشط ودائم' : 'جاهز'}
-                </span>
-              </div>
-              <p className="text-[11px] text-slate-500 truncate">
-                {storageStatus.nativeAndroid.filePath}
-              </p>
-            </div>
-
-            <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-1">
-              <div className="flex items-center justify-between">
-                <span className="font-extrabold text-slate-800 dark:text-slate-200">
-                  الكتابة الذرية والأمان
-                </span>
-                <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
-                  محمي 100%
-                </span>
-              </div>
-              <p className="text-[11px] text-slate-500">
-                يُنشئ التطبيق نسخة أمان تلقائية قبل أي استعادة لبياناتك.
-              </p>
-            </div>
-
-            <div className="p-3.5 rounded-2xl bg-teal-50/60 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-800 space-y-1">
-              <div className="flex items-center justify-between">
-                <span className="font-extrabold text-teal-900 dark:text-teal-200">
-                  ملفات الأقسام الدائمة (15 قسم)
-                </span>
-                <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
-                  محفوظة داخلياً
-                </span>
-              </div>
-              <p className="text-[11px] text-teal-800 dark:text-teal-300 truncate">
-                al_edara_db/بيانات_الأقسام
-              </p>
-            </div>
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-            {/* 1. Host Disk File / Personal Device IndexedDB */}
-            <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-1">
-              <div className="flex items-center justify-between">
-                <span className="font-extrabold text-slate-800 dark:text-slate-200">
-                  {storageStatus?.serverFile.reachable ? 'ملف القرص المحلي (.db)' : 'قاعدة البيانات الدائمة (IndexedDB)'}
-                </span>
-                <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
-                  {storageStatus?.serverFile.exists
-                    ? 'متصل ومحفوظ دائماً'
-                    : storageStatus?.serverFile.reachable
-                    ? 'جاهز للحفظ'
-                    : 'محفوظ دائماً على جهازك'}
-                </span>
-              </div>
-              <p className="text-[11px] text-slate-500 truncate">
-                {storageStatus?.serverFile.reachable
-                  ? storageStatus.serverFile.filePath || 'data/al_edara_database.db'
-                  : 'تخزين محلي دائم لا يُمسح عند إغلاق المتصفح'}
-              </p>
-            </div>
-
-            {/* 2. Browser OPFS + Persistent Storage */}
-            <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-1">
-              <div className="flex items-center justify-between">
-                <span className="font-extrabold text-slate-800 dark:text-slate-200">ملفات المتصفح الدائمة (OPFS)</span>
-                <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
-                  {storageStatus?.browserPersisted ? 'محمي ودائم 100%' : 'مفعّل محلياً'}
-                </span>
-              </div>
-              <p className="text-[11px] text-slate-500">
-                {storageStatus?.opfsAvailable ? 'نظام الملفات المحلي الخاص + IndexedDB نشط' : 'IndexedDB نشط'}
-              </p>
-            </div>
-
-            {/* 3. Direct User Device File Link */}
-            <div className="p-3.5 rounded-2xl bg-teal-50/60 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-800 space-y-1">
-              <div className="flex items-center justify-between">
-                <span className="font-extrabold text-teal-900 dark:text-teal-200">ملف مرتبط مباشرة بجهازك</span>
-                <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${
-                  storageStatus?.linkedDeviceFile.linked && storageStatus.linkedDeviceFile.permission === 'granted'
-                    ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
-                    : storageStatus?.linkedDeviceFile.linked
-                    ? 'bg-amber-100 text-amber-800'
-                    : 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
-                }`}>
-                  {storageStatus?.linkedDeviceFile.linked
-                    ? (storageStatus.linkedDeviceFile.permission === 'granted' ? 'مزامنة تلقائية نشطة' : 'بحاجة لتأكيد الصلاحية')
-                    : 'غير مرتبط بعد'}
-                </span>
-              </div>
-              <p className="text-[11px] text-teal-800 dark:text-teal-300 truncate">
-                {storageStatus?.linkedDeviceFile.linked
-                  ? `الملف: ${storageStatus.linkedDeviceFile.fileName}`
-                  : 'اختر مجلداً على جهازك لحفظ نسخة تلقائية فيه مع كل تعديل'}
-              </p>
-            </div>
-          </div>
-        )}
-
-        {/* Device File Direct Link Controls */}
-        {storageStatus?.linkedDeviceFile.supported && (
-          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-            <button
-              type="button"
-              onClick={handleLinkNewDeviceFile}
-              disabled={linkingFile}
-              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold transition active:scale-95"
-            >
-              <Link2 className="w-4 h-4" />
-              <span>إنشاء وربط ملف قاعدة بيانات دائم على جهازك (.db)</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleLinkExistingDeviceFile}
-              disabled={linkingFile}
-              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200 text-slate-800 text-xs font-bold transition active:scale-95"
-            >
-              <FolderOpen className="w-4 h-4 text-amber-600" />
-              <span>ربط وفتح ملف (.db) موجود على الجهاز</span>
-            </button>
-
-            {storageStatus?.linkedDeviceFile.linked && storageStatus.linkedDeviceFile.permission !== 'granted' && (
-              <button
-                type="button"
-                onClick={handleReconnectDeviceFile}
-                className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold transition active:scale-95"
-              >
-                <CheckCircle className="w-4 h-4" />
-                <span>تفعيل صلاحية الكتابة التلقائية للملف</span>
-              </button>
-            )}
-
-            {storageStatus?.linkedDeviceFile.linked && (
-              <button
-                type="button"
-                onClick={handleUnlinkDeviceFile}
-                className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 text-xs font-bold transition"
-              >
-                <Unlink className="w-3.5 h-3.5" />
-                <span>فك الارتباط</span>
-              </button>
-            )}
-          </div>
-        )}
-      </div>
-
       {/* SECTION 1: EXPORT & RESTORE ACTIONS */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-        {/* Export Card */}
+        {/* Backup Status & Actions Card */}
         <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 p-6 shadow-sm space-y-4">
           <div className="flex items-center gap-2.5">
             <div className="w-10 h-10 rounded-2xl bg-teal-50 dark:bg-teal-950/60 text-teal-800 dark:text-teal-300 flex items-center justify-center shrink-0">
@@ -581,56 +751,156 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
             </div>
             <div>
               <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
-                تصدير نسخة احتياطية كاملة (Export)
+                النسخ الاحتياطي
               </h3>
-              <p className="text-xs text-slate-500">
-                حفظ قاعدة البيانات بالكامل كملف مستقل على الهاتف
-              </p>
             </div>
           </div>
 
-          <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-            يحتوي ملف النسخة الاحتياطية على جميع بيانات الطلاب، المجموعات، السناتر، سجلات الحضور
-            الدقيقة، الدرجات، وكافة الإيصالات المالية والإعدادات.
-          </p>
+          {/* Explicit Web Preview Limitation Notice */}
+          {!isNative && (
+            <div className="rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300/80 dark:border-amber-700/70 p-3.5 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5 leading-relaxed">
+              <Smartphone className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <span>{WEB_PREVIEW_BACKUP_NOTICE}</span>
+            </div>
+          )}
 
-          <ExportFolderControl />
+          {/* Honest Backup Folder & Schedule Summary */}
+          <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 p-3.5 space-y-2.5 text-xs">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-slate-600 dark:text-slate-300 shrink-0">
+                <FolderOpen className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
+                <span>المجلد المختار:</span>
+              </div>
+              <div className="text-left min-w-0">
+                <div className="font-bold text-slate-900 dark:text-white truncate">{folderLabel}</div>
+                <div
+                  className={`inline-flex items-center gap-1 text-[11px] font-bold ${
+                    isNative
+                      ? folderOk
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-red-600 dark:text-red-400'
+                      : 'text-amber-700 dark:text-amber-400'
+                  }`}
+                >
+                  {isNative ? (
+                    folderOk ? (
+                      <>
+                        <ShieldCheck className="w-3 h-3" />
+                        <span>صلاحية دائمة متاحة ومفحوصة</span>
+                      </>
+                    ) : (
+                      <>
+                        <ShieldAlert className="w-3 h-3" />
+                        <span>يتطلب إعادة اختيار المجلد</span>
+                      </>
+                    )
+                  ) : (
+                    <>
+                      <ShieldAlert className="w-3 h-3" />
+                      <span>غير متاح في معاينة الويب (يتطلب تثبيت APK)</span>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
 
-          <div className="space-y-2 pt-2">
-            {/* Primary Action Button: Export Complete SQLite .db */}
+            <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200/70 dark:border-slate-700/70">
+              <span className="text-slate-600 dark:text-slate-300">حالة الجدولة:</span>
+              <span className="font-bold text-slate-900 dark:text-white">
+                {formatSchedulerStateLabel(isNative, schedule, storagePrefs, nativeScheduler)}
+              </span>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200/70 dark:border-slate-700/70">
+              <span className="text-slate-600 dark:text-slate-300">آخر نسخة ناجحة:</span>
+              <span className="font-bold text-slate-900 dark:text-white">
+                {formatArabicDate(lastSuccessDate)}
+                {lastSuccess?.fileSize ? ` (${formatStorageBytes(lastSuccess.fileSize)})` : ''}
+              </span>
+            </div>
+
+            <div className="space-y-1 pt-2 border-t border-slate-200/70 dark:border-slate-700/70">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-600 dark:text-slate-300">آخر محاولة:</span>
+                <span
+                  className={`font-bold ${
+                    !lastAttempt
+                      ? 'text-slate-500 dark:text-slate-400'
+                      : lastAttemptFailed
+                      ? 'text-red-600 dark:text-red-400'
+                      : 'text-emerald-700 dark:text-emerald-400'
+                  }`}
+                >
+                  {!lastAttempt
+                    ? 'لا توجد محاولات بعد'
+                    : `${formatArabicDate(lastAttempt.completedAt || lastAttempt.createdAt)} · ${
+                        lastAttemptFailed ? 'فشلت' : 'نجحت'
+                      }`}
+                </span>
+              </div>
+              {lastAttemptFailed && lastAttempt?.errorMessage && (
+                <p className="text-[11px] text-red-600 dark:text-red-400 font-bold leading-relaxed">
+                  السبب: {lastAttempt.errorMessage}
+                </p>
+              )}
+              {isNative && !folderOk && storagePrefs?.backupFolderError && (
+                <p className="text-[11px] text-red-600 dark:text-red-400 font-bold leading-relaxed">
+                  {storagePrefs.backupFolderError}
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="space-y-2.5 pt-1">
+            {/* Primary Action Buttons */}
             <button
               onClick={handleExportSqliteDb}
-              disabled={exporting}
-              className="w-full py-3 px-4 rounded-xl bg-teal-700 hover:bg-teal-800 text-white font-extrabold text-xs shadow-md transition active:scale-98 flex items-center justify-center gap-2"
+              disabled={exporting || restoring || isBackupOperationInProgress()}
+              className="w-full py-3 px-4 rounded-xl bg-teal-700 hover:bg-teal-800 text-white font-extrabold text-xs shadow-md transition active:scale-98 flex items-center justify-center gap-2 disabled:opacity-60"
             >
               <HardDrive className="w-4 h-4" />
-              <span>{exporting ? 'جاري تجهيز وتصدير SQLite...' : 'تصدير نسخة احتياطية كاملة (.db)'}</span>
+              <span>{exporting ? 'جاري التحقق والحفظ...' : 'نسخ احتياطي الآن'}</span>
             </button>
 
-            {/* Optional encrypted archive export */}
-            <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
-              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
-                كلمة مرور اختيارية لتشفير ملف النسخة الاحتياطية:
-              </label>
-              <div className="flex gap-2">
-                <input
-                  autoComplete="off"
-                  autoCorrect="off"
-                  autoCapitalize="none"
-                  spellCheck={false}
-                  type="password"
-                  value={backupPassword}
-                  onChange={(e) => setBackupPassword(e.target.value)}
-                  placeholder="اترك فارغاً لتصدير بدون تشفير..."
-                  className="flex-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-1.5 text-xs"
-                />
-                <button
-                  onClick={handleExportJsonArchive}
-                  disabled={exporting}
-                  className="px-3 py-1.5 rounded-xl border border-teal-700 text-teal-800 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-950/40 text-xs font-bold whitespace-nowrap"
+            <button
+              type="button"
+              onClick={handleChangeBackupFolder}
+              disabled={changingFolder || exporting || restoring || isBackupOperationInProgress()}
+              className="w-full py-2.5 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-900 dark:text-white border border-slate-200 dark:border-slate-700 font-extrabold text-xs transition flex items-center justify-center gap-2 disabled:opacity-60"
+            >
+              <FolderOpen className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+              <span>
+                {changingFolder
+                  ? 'جاري فتح المجلدات...'
+                  : isNative
+                  ? 'تغيير مجلد النسخ الاحتياطي'
+                  : 'تحديد مجلد تصدير للمتصفح (اختياري)'}
+              </span>
+            </button>
+
+            {/* Automatic Backup Frequency Selector */}
+            <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="periodic-backup-frequency"
+                  className="text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5"
                 >
-                  تصدير أرشيف JSON
-                </button>
+                  <Clock className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
+                  <span>تكرار النسخ التلقائي</span>
+                </label>
+                <select
+                  id="periodic-backup-frequency"
+                  value={schedule.enabled ? schedule.frequency : 'disabled'}
+                  disabled={savingSchedule}
+                  onChange={(e) => handleFrequencyChange(e.target.value as BackupFrequency)}
+                  className="px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-teal-500 disabled:opacity-60"
+                >
+                  <option value="disabled">{BACKUP_FREQUENCY_LABELS.disabled}</option>
+                  <option value="daily">{BACKUP_FREQUENCY_LABELS.daily}</option>
+                  <option value="weekly">{BACKUP_FREQUENCY_LABELS.weekly}</option>
+                  <option value="monthly">{BACKUP_FREQUENCY_LABELS.monthly}</option>
+                  <option value="yearly">{BACKUP_FREQUENCY_LABELS.yearly}</option>
+                </select>
               </div>
             </div>
           </div>
@@ -644,53 +914,110 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
             </div>
             <div>
               <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
-                استعادة نسخة احتياطية (Restore)
+                استعادة نسخة احتياطية
               </h3>
-              <p className="text-xs text-slate-500">
-                استيراد ملف قاعدة بيانات .db أو .json لاستعادة كافة السجلات
-              </p>
             </div>
           </div>
 
           <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-            يقوم النظام بفحص سلامة الملف والتحقق من عدم تلفه قبل الاستبدال، ويأخذ نسخة أمان احتياطية
-            تلقائية لمنع أي فقدان مفاجئ للبيانات.
+            سيتم فحص الملف والتأكد من سلامته قبل الاستبدال، مع حفظ نسخة أمان موثقة للبيانات الحالية قبل تنفيذ الاستعادة.
           </p>
 
-          {/* Hidden File Input */}
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".db,.sqlite,.json"
-            onChange={handleFileSelectedForRestore}
-            className="hidden"
-          />
+          {/* Primary Native SAF Folder Restore (completely separate from external file picker) */}
+          <div className="space-y-2">
+            <button
+              type="button"
+              onClick={handleLoadAndRestoreFromSafFolder}
+              disabled={
+                !isNative ||
+                exporting ||
+                restoring ||
+                loadingSafBackups ||
+                isBackupOperationInProgress()
+              }
+              className="w-full py-3 px-4 rounded-xl bg-teal-700 hover:bg-teal-800 text-white font-extrabold text-xs shadow-md transition active:scale-98 flex items-center justify-center gap-2 disabled:opacity-55"
+            >
+              <FolderOpen className="w-4 h-4" />
+              <span>
+                {loadingSafBackups
+                  ? 'جاري قراءة المجلد...'
+                  : 'استعادة من مجلد النسخ الاحتياطي المحدد (SAF)'}
+              </span>
+            </button>
 
-          <div>
-            <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
-              إذا كانت النسخة مشفرة، اكتب كلمة المرور:
-            </label>
-            <input
-              autoComplete="off"
-              autoCorrect="off"
-              autoCapitalize="none"
-              spellCheck={false}
-              type="password"
-              value={restorePasswordInput}
-              onChange={(e) => setRestorePasswordInput(e.target.value)}
-              placeholder="كلمة مرور فك التشفير..."
-              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-1.5 text-xs mb-2"
-            />
+            {!isNative && (
+              <p className="text-[11px] text-amber-700 dark:text-amber-400 font-bold">
+                الاستعادة المباشرة من مجلد SAF متاحة داخل تطبيق Android (APK) فقط.
+              </p>
+            )}
+
+            {isNative && safBackupsError && (
+              <p className="text-[11px] text-red-600 dark:text-red-400 font-bold">
+                {safBackupsError}
+              </p>
+            )}
+
+            {isNative && safListLoaded && safBackups.length > 0 && (
+              <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 p-3 space-y-2">
+                <div className="text-[11px] font-extrabold text-slate-700 dark:text-slate-200">
+                  النسخ المتاحة داخل المجلد المحدد:
+                </div>
+                {safBackups.map((item) => (
+                  <div
+                    key={item.documentUri}
+                    className="flex items-center justify-between gap-2 p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-700 text-[11px]"
+                  >
+                    <div className="min-w-0 text-right">
+                      <div className="font-bold text-slate-900 dark:text-white truncate">
+                        {item.displayName}
+                      </div>
+                      <div className="text-slate-500 dark:text-slate-400">
+                        {formatStorageBytes(item.sizeBytes)} ·{' '}
+                        {item.lastModifiedMs
+                          ? new Date(item.lastModifiedMs).toLocaleString('ar-EG')
+                          : 'تاريخ غير معروف'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={exporting || restoring || isBackupOperationInProgress()}
+                      onClick={() => {
+                        if (storagePrefs?.backupFolderUri) {
+                          void stageAndConfirmSafBackup(item, storagePrefs.backupFolderUri);
+                        }
+                      }}
+                      className="shrink-0 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold disabled:opacity-60"
+                    >
+                      فحص واستعادة
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
-          <button
-            onClick={() => fileInputRef.current?.click()}
-            disabled={restoring}
-            className="w-full py-3 px-4 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-extrabold text-xs shadow-md transition active:scale-98 flex items-center justify-center gap-2"
-          >
-            <Upload className="w-4 h-4" />
-            <span>{restoring ? 'جاري التحقق والاستعادة...' : 'استعادة نسخة احتياطية كاملة (اختيار ملف)'}</span>
-          </button>
+          <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2">
+            {/* Hidden File Input for manual external file picker */}
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".db,.sqlite,.json"
+              onChange={handleFileSelectedForRestore}
+              className="hidden"
+            />
+
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={exporting || restoring || loadingSafBackups || isBackupOperationInProgress()}
+              className="w-full py-2.5 px-4 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-extrabold text-xs shadow-sm transition active:scale-98 flex items-center justify-center gap-2 disabled:opacity-60"
+            >
+              <Upload className="w-4 h-4" />
+              <span>
+                {restoring ? 'جاري التحقق والاستعادة...' : 'اختيار ملف خارجي يدويًا (.db / .sqlite / .json)'}
+              </span>
+            </button>
+          </div>
 
           {restoreMessage && (
             <div className="p-3 rounded-xl bg-emerald-100 text-emerald-900 text-xs font-bold flex items-center gap-2">
@@ -711,8 +1038,9 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
               <span className="text-[11px] text-slate-500">هل حدث خطأ بعد الاستعادة؟</span>
               <button
                 type="button"
+                disabled={exporting || restoring || isBackupOperationInProgress()}
                 onClick={handleRollback}
-                className="text-xs font-bold text-amber-700 dark:text-amber-400 underline"
+                className="text-xs font-bold text-amber-700 dark:text-amber-400 underline disabled:opacity-50"
               >
                 التراجع واسترجاع نسخة الأمان
               </button>
@@ -738,9 +1066,9 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
             </h4>
             <ol className="list-decimal list-inside space-y-1 text-slate-600 dark:text-slate-300 pr-2">
               <li>افتح تطبيق <strong>Al-Edara (الإدارة)</strong>.</li>
-              <li>توجه إلى قسم <strong>النسخ الاحتياطي والإعدادات</strong>.</li>
-              <li>اضغط على زر <strong>تصدير نسخة احتياطية كاملة (.db)</strong>.</li>
-              <li>أرسل الملف الناتج عبر البلوتوث، وصلة USB، أو شير إت للهاتف الجديد.</li>
+              <li>توجه إلى قسم <strong>النسخ الاحتياطي</strong>.</li>
+              <li>اضغط على زر <strong>نسخ احتياطي الآن</strong>.</li>
+              <li>أرسل الملف <strong>{FULL_BACKUP_FILE_NAME}</strong> من المجلد المختار للهاتف الجديد.</li>
             </ol>
           </div>
 
@@ -751,7 +1079,7 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
             </h4>
             <ol className="list-decimal list-inside space-y-1 text-slate-600 dark:text-slate-300 pr-2">
               <li>ثبت أو افتح تطبيق <strong>Al-Edara (الإدارة)</strong>.</li>
-              <li>توجه لقسم النسخ الاحتياطي واضغط <strong>استعادة نسخة احتياطية كاملة</strong>.</li>
+              <li>توجه لقسم النسخ الاحتياطي واضغط <strong>استعادة نسخة احتياطية</strong>.</li>
               <li>اختر الملف الذي استلمته من الهاتف القديم.</li>
               <li>ستظهر لك جميع بيانات الطلاب، الدرجات، الحضور، والماليات فوراً وبدقة 100%.</li>
             </ol>
@@ -777,7 +1105,7 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
                 {confirmModal.title}
               </h3>
             </div>
-            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed whitespace-pre-line">
               {confirmModal.message}
             </p>
             <div className="flex items-center gap-2 pt-2">
@@ -798,7 +1126,13 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => setConfirmModal(null)}
+                onClick={async () => {
+                  const cancelFn = confirmModal.onCancel;
+                  setConfirmModal(null);
+                  if (cancelFn) {
+                    await cancelFn();
+                  }
+                }}
                 className="py-2.5 px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-xs font-bold hover:bg-slate-100 dark:hover:bg-slate-800 transition"
               >
                 إلغاء

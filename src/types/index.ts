@@ -216,6 +216,7 @@ export interface AttendanceRecord {
   homework_status: 'completed' | 'not_completed' | 'partial' | 'none';
   teacher_notes?: string;
   session_number?: number | null;
+  late_minutes?: number | null;
   created_at: string;
   updated_at?: string;
 }

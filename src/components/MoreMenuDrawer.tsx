@@ -12,7 +12,6 @@ import {
   ArrowLeftRight,
   FileSpreadsheet,
   Volume2,
-  FolderCheck,
   Info,
   Briefcase,
 } from 'lucide-react';
@@ -102,16 +101,9 @@ export const MoreMenuDrawer: React.FC<MoreMenuDrawerProps> = ({
       color: 'text-teal-700 bg-teal-50 dark:bg-teal-950/50 dark:text-teal-300',
     },
     {
-      id: 'storage-location',
-      title: 'مكان التخزين الدائم',
-      description: 'مجلد البرنامج (Al-Edara) ومعرفة مسار حفظ كل البيانات',
-      icon: FolderCheck,
-      color: 'text-emerald-700 bg-emerald-50 dark:bg-emerald-950/50 dark:text-emerald-300',
-    },
-    {
       id: 'backup',
-      title: 'النسخ الاحتياطي والإعدادات',
-      description: 'تصدير واستيراد SQLite .db وحماية البيانات',
+      title: 'النسخ الاحتياطي',
+      description: 'تصدير واستيراد SQLite .db',
       icon: Settings,
       color: 'text-slate-700 bg-slate-100 dark:bg-slate-800 dark:text-slate-200',
     },

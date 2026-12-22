@@ -144,28 +144,7 @@ export function openWhatsAppDeepLinkSafe(
     return;
   }
 
-  if (!options?.skipDepartmentPicker) {
-    const pickerHandler = getWhatsAppPickerHandler();
-    if (pickerHandler) {
-      void getStaffMembers()
-        .then((staffList) => {
-          if (staffList.length > 0) {
-            pickerHandler({
-              phone: cleanPhone,
-              message: text,
-              targetWindowName,
-            });
-          } else {
-            void openWhatsAppDirectSafe(cleanPhone, text, targetWindowName);
-          }
-        })
-        .catch(() => {
-          void openWhatsAppDirectSafe(cleanPhone, text, targetWindowName);
-        });
-      return;
-    }
-  }
-
+  // Send directly to WhatsApp without opening an intermediate verification/picker modal
   void openWhatsAppDirectSafe(cleanPhone, text, targetWindowName);
 }
 

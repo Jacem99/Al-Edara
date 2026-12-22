@@ -7,6 +7,9 @@ on:
       - main
       - master
 
+permissions:
+  contents: read
+
 jobs:
   build-android-debug:
     name: Build Al-Edara Debug APK
@@ -21,6 +24,7 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: 'npm'
 
       - name: Setup Java 21 (Temurin)
         uses: actions/setup-java@v4
@@ -28,10 +32,10 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Setup Android SDK
+      - name: Setup Android SDK 36
         uses: android-actions/setup-android@v4
         with:
-          packages: 'platform-tools'
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
 
       - name: Cache Gradle packages and wrapper
         uses: actions/cache@v4
@@ -43,36 +47,72 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-gradle-
 
-      - name: Install Node dependencies
-        run: npm install --no-audit --no-fund
+      - name: Install Node dependencies cleanly (npm ci)
+        run: npm ci --no-audit --no-fund
 
       - name: TypeScript typecheck
         run: npm run lint
 
-      - name: Build production web bundle
+      - name: Run isolated sql.js backup/restore tests
+        run: npx tsx tests/sqljs-backup-restore.test.ts
+
+      - name: Build Android web bundle
         run: npm run build:android
 
       - name: Sync Capacitor Android project
         run: npx cap sync android
 
+      - name: Run Android Gradle JVM unit tests
+        working-directory: android
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Verify Android Native configuration, plugins, and synced bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f android/app/src/main/assets/public/index.html
+          grep -q 'applicationId "com.aledara.teachermanager"' android/app/build.gradle
+          grep -q "appId: 'com.aledara.teachermanager'" capacitor.config.ts
+          grep -q '@capacitor-community/sqlite' android/app/src/main/assets/capacitor.plugins.json
+          grep -q 'androidx.work:work-runtime:' android/app/build.gradle
+          test -f android/app/src/main/java/com/aledara/teachermanager/BackupRestoreLock.java
+          test -f android/app/src/main/java/com/aledara/teachermanager/BackupSchemaValidator.java
+          test -f android/app/src/main/java/com/aledara/teachermanager/SafBackupHelper.java
+          test -f android/app/src/main/java/com/aledara/teachermanager/BackupSchedulerPlugin.java
+          test -f android/app/src/main/java/com/aledara/teachermanager/PeriodicBackupWorker.java
+          grep -q 'registerPlugin(BackupSchedulerPlugin.class)' android/app/src/main/java/com/aledara/teachermanager/MainActivity.java
+
       - name: Build Debug APK with Gradle
         working-directory: android
+        shell: bash
         run: |
+          set -euo pipefail
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon --stacktrace
 
-      - name: Verify APK integrity and prepare artifact
+      - name: Verify APK integrity, size, and SHA-256 checksum
+        shell: bash
         run: |
+          set -euo pipefail
           APK_PATH="android/app/build/outputs/apk/debug/app-debug.apk"
           test -f "$APK_PATH"
+          test -s "$APK_PATH"
           unzip -tq "$APK_PATH"
           ls -lh "$APK_PATH"
+          sha256sum "$APK_PATH"
           cp "$APK_PATH" Al-Edara-debug.apk
+          sha256sum Al-Edara-debug.apk > Al-Edara-debug.apk.sha256
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Al-Edara-debug-apk
-          path: Al-Edara-debug.apk
+          path: |
+            Al-Edara-debug.apk
+            Al-Edara-debug.apk.sha256
           if-no-files-found: error
           retention-days: 30

@@ -171,14 +171,9 @@ export const APP_PERMISSIONS: PermissionDefinition[] = [
     description: 'تخصيص أصوات الدفع والتصدير وحفظ الملفات والنسخ الاحتياطي والرسائل',
   },
   {
-    key: 'storage-location',
-    label: 'مكان التخزين الدائم ومجلد البرنامج',
-    description: 'معرفة أماكن حفظ كل البيانات على الجهاز وربط مجلد Al-Edara',
-  },
-  {
     key: 'backup',
-    label: 'النسخ الاحتياطي وملفات الجهاز',
-    description: 'تصدير واستيراد قاعدة البيانات وربط ملف الجهاز',
+    label: 'النسخ الاحتياطي',
+    description: 'تصدير واستيراد قاعدة البيانات',
   },
 ];
 

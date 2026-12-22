@@ -12,7 +12,6 @@ import {
   ShieldAlert,
   ArrowLeftRight,
   LogOut,
-  WifiOff,
 } from 'lucide-react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { App as CapApp } from '@capacitor/app';
@@ -23,7 +22,6 @@ import { TeacherSettings } from './types';
 import {
   forcePersistDatabase,
   getAppExportSubfolderHandleIfGranted,
-  getDatabase,
 } from './db/sqlite';
 import { isCapacitorNativeApp } from './services/nativeStorage';
 import { getTeacherSettings, getStaffMembers } from './services/dataService';
@@ -45,8 +43,26 @@ import { TeacherProfileView } from './components/TeacherProfileView';
 import { HrDepartmentsModuleView } from './components/hr/HrDepartmentsModuleView';
 import { FilesArchiveView } from './components/FilesArchiveView';
 import { SoundSettingsView } from './components/SoundSettingsView';
-import { StorageLocationView } from './components/StorageLocationView';
 import { AboutView } from './components/AboutView';
+import {
+  evaluateStartupBackupGate,
+  formatStorageBytes,
+  getStoragePreferences,
+  initializeAutomaticStorage,
+  resolveRuntimePlatformMode,
+  restoreVerifiedFullDatabaseBackup,
+  saveStoragePreferences,
+  type DiscoveredRestoreCandidate,
+  type RuntimePlatformMode,
+  type SafGateState,
+  type StoragePreferences,
+} from './services/storageManagerService';
+import {
+  checkAndTriggerMissedBackupIfDue,
+  checkSafBackupFolderAccess,
+  syncNativeBackupScheduleOnStartup,
+} from './services/backupSchedulerService';
+import { MandatoryBackupFolderGate } from './components/MandatoryBackupFolderGate';
 import {
   DepartmentGateModal,
   ActiveDepartmentSession,
@@ -75,7 +91,6 @@ const ORDERED_TABS = [
   'hr-departments',
   'files',
   'sounds',
-  'storage-location',
   'backup',
   'about',
 ];
@@ -86,8 +101,18 @@ interface NavHistoryEntry {
 }
 
 export default function App() {
+  const [startupPhase, setStartupPhase] = useState<'initializing' | 'error' | 'ready'>('initializing');
+  const [platformMode, setPlatformMode] = useState<RuntimePlatformMode>(() =>
+    resolveRuntimePlatformMode(isCapacitorNativeApp())
+  );
+  const [safGateState, setSafGateState] = useState<SafGateState>('pending');
+  const [safPermissionWasLost, setSafPermissionWasLost] = useState(false);
   const [dbReady, setDbReady] = useState(false);
   const [dbError, setDbError] = useState<string | null>(null);
+  const [discoveredBackup, setDiscoveredBackup] = useState<DiscoveredRestoreCandidate | null>(null);
+  const [restoringDiscovered, setRestoringDiscovered] = useState(false);
+  const [discoveredRestoreError, setDiscoveredRestoreError] = useState<string | null>(null);
+  const [safPrefs, setSafPrefs] = useState<StoragePreferences | null>(null);
   const [teacher, setTeacher] = useState<TeacherSettings | null>(null);
 
   // Startup Department / Role Session Gate (Asked every time app opens)
@@ -107,6 +132,7 @@ export default function App() {
   const backToastTimerRef = useRef<number | null>(null);
   const isMoreDrawerOpenRef = useRef(false);
   const showBackExitToastRef = useRef(false);
+  const resumeSafCheckInFlightRef = useRef(false);
 
   // Direct modal trigger
   const [isAddStudentOpen, setIsAddStudentOpen] = useState(false);
@@ -186,11 +212,19 @@ export default function App() {
     };
   }, []);
 
-  // Initialize SQLite Database and load Teacher settings
+  // Deterministic startup sequence:
+  // 1. Verify SQLite database integrity FIRST (fail-closed on error)
+  // 2. Explicitly detect runtime platform (`android_native` vs `web_preview`)
+  // 3. On Android Native, verify SAF `content://` URI permission before marking ready
+  // 4. Only reveal MandatoryBackupFolderGate / discoveredBackup / DepartmentGate / Home after phase === 'ready'
   const initApp = async () => {
     try {
+      setStartupPhase('initializing');
+      setSafGateState('pending');
+      setDbReady(false);
       setDbError(null);
-      await getDatabase();
+
+      const autoInit = await initializeAutomaticStorage();
       const [settings, , persistedExportDir] = await Promise.all([
         getTeacherSettings(),
         getStaffMembers().catch(() => []),
@@ -204,13 +238,26 @@ export default function App() {
       }
       setTeacher(settings);
       sound.syncFromTeacher(settings);
+      setPlatformMode(autoInit.platformMode);
+      setSafPrefs(autoInit.preferences);
+      setSafGateState(autoInit.safGateState);
+      setSafPermissionWasLost(autoInit.permissionWasLost);
+      setDiscoveredBackup(autoInit.discoveredBackup);
+      setDiscoveredRestoreError(null);
       setDbReady(true);
-      if (isCapacitorNativeApp()) {
+      setStartupPhase('ready');
+
+      if (autoInit.platformMode === 'android_native') {
+        void syncNativeBackupScheduleOnStartup();
+        if (autoInit.safGateState === 'verified') {
+          void checkAndTriggerMissedBackupIfDue();
+        }
         void SplashScreen.hide({ fadeOutDuration: 200 }).catch(() => {});
       }
     } catch (err: any) {
       console.error('Database initialization failed:', err);
       setDbReady(false);
+      setStartupPhase('error');
       setDbError(err?.message || 'فشل تشغيل محرك قاعدة بيانات SQLite المحلي');
       if (isCapacitorNativeApp()) {
         void SplashScreen.hide({ fadeOutDuration: 150 }).catch(() => {});
@@ -222,13 +269,72 @@ export default function App() {
     initApp();
   }, []);
 
-  // Native Android app lifecycle: flush SQLite immediately when app moves to background
+  // Native Android app lifecycle: flush SQLite on background, re-verify SAF & catch up missed backups on resume
   useEffect(() => {
     if (!isCapacitorNativeApp()) return;
     const stateListener = CapApp.addListener('appStateChange', ({ isActive }) => {
       if (!isActive) {
         void forcePersistDatabase().catch(() => {});
+        return;
       }
+      if (resumeSafCheckInFlightRef.current) return;
+      resumeSafCheckInFlightRef.current = true;
+      void (async () => {
+        try {
+          const prefs = await getStoragePreferences();
+          if (!prefs.backupFolderUri || !prefs.backupFolderUri.startsWith('content://')) {
+            const evalMissing = evaluateStartupBackupGate({
+              isNative: true,
+              backupFolderUri: null,
+              probeAccessible: false,
+            });
+            setSafPrefs(prefs);
+            setSafPermissionWasLost(evalMissing.permissionWasLost);
+            setSafGateState(evalMissing.safGateState);
+            return;
+          }
+          const access = await checkSafBackupFolderAccess(prefs.backupFolderUri);
+          const evalRes = evaluateStartupBackupGate({
+            isNative: true,
+            backupFolderUri: prefs.backupFolderUri,
+            probeAccessible: access.accessible,
+            probeError: access.error,
+          });
+          const updated = await saveStoragePreferences({
+            setupCompleted: !evalRes.requiresSafFolderSelection,
+            storageMode: evalRes.requiresSafFolderSelection
+              ? 'internal'
+              : 'internal_with_backup_folder',
+            backupFolderPermissionOk: !evalRes.requiresSafFolderSelection,
+            backupFolderVerified: !evalRes.requiresSafFolderSelection,
+            backupFolderLabel: access.label || prefs.backupFolderLabel,
+            backupFolderLastCheckedAt: new Date().toISOString(),
+            backupFolderError: evalRes.requiresSafFolderSelection ? evalRes.reason : null,
+          });
+          setSafPrefs(updated);
+          setSafPermissionWasLost(evalRes.permissionWasLost);
+          setSafGateState(evalRes.safGateState);
+          if (evalRes.safGateState === 'verified') {
+            void checkAndTriggerMissedBackupIfDue();
+          }
+        } catch (err: any) {
+          // Fail safe toward returning to the gate without touching or resetting the main DB.
+          setSafPermissionWasLost(true);
+          setSafGateState('required');
+          setSafPrefs((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  backupFolderPermissionOk: false,
+                  backupFolderError:
+                    err?.message || 'تعذر إعادة التحقق من صلاحية مجلد النسخ الاحتياطي.',
+                }
+              : prev
+          );
+        } finally {
+          resumeSafCheckInFlightRef.current = false;
+        }
+      })();
     });
     return () => {
       void stateListener.then((h) => h.remove()).catch(() => {});
@@ -314,9 +420,12 @@ export default function App() {
     []
   );
 
+  const isAndroidSafBlocked =
+    platformMode === 'android_native' && safGateState !== 'verified';
+
   // Prime browser history with a base sentinel entry + home entry once session begins
   useEffect(() => {
-    if (!dbReady || !activeSession) return;
+    if (startupPhase !== 'ready' || !dbReady || isAndroidSafBlocked || !activeSession) return;
 
     const rootTab = getRootTab(activeSession.permissions);
     if (!historyPrimedRef.current) {
@@ -333,13 +442,13 @@ export default function App() {
         // Ignore history restrictions in sandboxed environments
       }
     }
-  }, [dbReady, activeSession, currentTab, navigationContext, getRootTab]);
+  }, [startupPhase, dbReady, isAndroidSafBlocked, activeSession, currentTab, navigationContext, getRootTab]);
 
   // Intercept mobile / browser Back button: step back through app screens,
   // and on Home use two Back presses with a bottom toast to exit completely.
   useEffect(() => {
     const handlePopState = () => {
-      if (!dbReady || !activeSession) return;
+      if (startupPhase !== 'ready' || !dbReady || isAndroidSafBlocked || !activeSession) return;
 
       if (ignoringPopRef.current) {
         ignoringPopRef.current = false;
@@ -390,19 +499,18 @@ export default function App() {
     return () => {
       window.removeEventListener('popstate', handlePopState);
     };
-  }, [dbReady, activeSession, clearBackExitToast, getRootTab, triggerBackExitToast]);
+  }, [startupPhase, dbReady, isAndroidSafBlocked, activeSession, clearBackExitToast, getRootTab, triggerBackExitToast]);
 
   // Native Android Hardware Back Button handling via Capacitor App Plugin
   useEffect(() => {
     if (!isCapacitorNativeApp()) return;
 
     const backListener = CapApp.addListener('backButton', () => {
-      if (isMoreDrawerOpenRef.current) {
-        setIsMoreDrawerOpen(false);
-        return;
-      }
-
-      if (!dbReady || !activeSession) {
+      // Never allow hardware Back button to dismiss/bypass the mandatory SAF gate
+      if (startupPhase !== 'ready' || !dbReady || isAndroidSafBlocked || !activeSession) {
+        if (isMoreDrawerOpenRef.current) {
+          setIsMoreDrawerOpen(false);
+        }
         if (showBackExitToastRef.current) {
           clearBackExitToast();
           void forcePersistDatabase().finally(() => {
@@ -411,6 +519,11 @@ export default function App() {
           return;
         }
         triggerBackExitToast('dashboard');
+        return;
+      }
+
+      if (isMoreDrawerOpenRef.current) {
+        setIsMoreDrawerOpen(false);
         return;
       }
 
@@ -440,7 +553,7 @@ export default function App() {
     return () => {
       void backListener.then((h) => h.remove()).catch(() => {});
     };
-  }, [dbReady, activeSession, clearBackExitToast, getRootTab, triggerBackExitToast]);
+  }, [startupPhase, dbReady, isAndroidSafBlocked, activeSession, clearBackExitToast, getRootTab, triggerBackExitToast]);
 
   // Handle Department Selection at startup or switch
   const handleSelectSession = (session: ActiveDepartmentSession) => {
@@ -534,8 +647,30 @@ export default function App() {
     sound.syncFromTeacher(s);
   };
 
-  // Loading Splash Screen
-  if (!dbReady && !dbError) {
+  // 1. Database Fatal Error Screen (Fail-Closed: blocks writes and protects existing data)
+  if (startupPhase === 'error' || dbError) {
+    return (
+      <div className="min-h-screen bg-slate-900 text-white flex flex-col items-center justify-center p-6 text-center animate-in fade-in duration-200" dir="rtl">
+        <div className="w-16 h-16 rounded-2xl bg-red-950/80 border border-red-700 text-red-400 flex items-center justify-center mb-4">
+          <AlertTriangle className="w-8 h-8" />
+        </div>
+        <h2 className="text-xl font-bold">تعذر تشغيل قاعدة البيانات المحلية</h2>
+        <p className="text-xs text-red-300 max-w-md mt-2 leading-relaxed">{dbError}</p>
+        <p className="text-[11px] text-slate-400 max-w-md mt-2 leading-relaxed">
+          تم إيقاف كافة عمليات الكتابة تلقائياً لمنع إنشاء قاعدة فارغة أو الكتابة فوق بياناتك المحفوظة حتى تُحل المشكلة.
+        </p>
+        <button
+          onClick={initApp}
+          className="mt-6 px-5 py-2.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white font-bold text-xs shadow-md transition active:scale-95"
+        >
+          إعادة المحاولة
+        </button>
+      </div>
+    );
+  }
+
+  // 2. Loading Splash Screen (prevents any flash/race before DB + platform + SAF checks finish)
+  if (startupPhase !== 'ready' || !dbReady || safGateState === 'pending') {
     return (
       <div className="min-h-screen bg-slate-900 text-white flex flex-col items-center justify-center p-6 text-center select-none animate-in fade-in duration-300" dir="rtl">
         <div className="w-20 h-20 rounded-3xl bg-teal-700/80 border border-teal-500/40 flex items-center justify-center shadow-2xl mb-5 animate-pulse">
@@ -559,25 +694,127 @@ export default function App() {
     );
   }
 
-  // Database Fatal Error Screen (Fail-Closed: blocks writes and protects existing data)
-  if (dbError) {
+  // 3. Mandatory Android SAF Backup Folder Setup Gate
+  // Strictly BEFORE discoveredBackup prompt, DepartmentGateModal, and Home.
+  if (isAndroidSafBlocked) {
     return (
-      <div className="min-h-screen bg-slate-900 text-white flex flex-col items-center justify-center p-6 text-center animate-in fade-in duration-200" dir="rtl">
-        <div className="w-16 h-16 rounded-2xl bg-red-950/80 border border-red-700 text-red-400 flex items-center justify-center mb-4">
-          <AlertTriangle className="w-8 h-8" />
-        </div>
-        <h2 className="text-xl font-bold">تعذر تشغيل قاعدة البيانات المحلية</h2>
-        <p className="text-xs text-red-300 max-w-md mt-2 leading-relaxed">{dbError}</p>
-        <p className="text-[11px] text-slate-400 max-w-md mt-2 leading-relaxed">
-          تم إيقاف كافة عمليات الكتابة تلقائياً لمنع إنشاء قاعدة فارغة أو الكتابة فوق بياناتك المحفوظة حتى تُحل المشكلة.
-        </p>
-        <button
-          onClick={initApp}
-          className="mt-6 px-5 py-2.5 rounded-xl bg-teal-700 hover:bg-teal-800 text-white font-bold text-xs shadow-md transition active:scale-95"
+      <MotionConfig reducedMotion="user">
+        <MandatoryBackupFolderGate
+          permissionWasLost={safPermissionWasLost || Boolean(safPrefs?.backupFolderUri)}
+          previousFolderLabel={safPrefs?.backupFolderLabel}
+          initialError={safPrefs?.backupFolderError}
+          onFolderVerified={(updatedPrefs) => {
+            const hasVerifiedSafUri = Boolean(
+              platformMode === 'android_native' &&
+                updatedPrefs.backupFolderUri &&
+                updatedPrefs.backupFolderUri.startsWith('content://') &&
+                updatedPrefs.backupFolderPermissionOk &&
+                updatedPrefs.backupFolderVerified
+            );
+            setSafPrefs(updatedPrefs);
+            if (!hasVerifiedSafUri) {
+              setSafPermissionWasLost(true);
+              setSafGateState('required');
+              return;
+            }
+            setSafPermissionWasLost(false);
+            setSafGateState('verified');
+            void syncNativeBackupScheduleOnStartup();
+            void checkAndTriggerMissedBackupIfDue();
+          }}
+        />
+      </MotionConfig>
+    );
+  }
+
+  // 4. Optional non-blocking reinstall backup restore prompt (only when fresh install finds a valid backup)
+  const handleConfirmDiscoveredRestore = async () => {
+    if (!discoveredBackup) return;
+    try {
+      setRestoringDiscovered(true);
+      setDiscoveredRestoreError(null);
+      await restoreVerifiedFullDatabaseBackup(discoveredBackup.bytes);
+      const refreshedTeacher = await getTeacherSettings();
+      setTeacher(refreshedTeacher);
+      sound.syncFromTeacher(refreshedTeacher);
+      sound.playEvent('backup');
+      setDiscoveredBackup(null);
+      setDbSyncVersion((v) => v + 1);
+    } catch (err: any) {
+      setDiscoveredRestoreError(
+        err?.message || 'تعذر استعادة النسخة الاحتياطية. بقيت قاعدة البيانات الحالية والملف الأصلي كما هما.'
+      );
+    } finally {
+      setRestoringDiscovered(false);
+    }
+  };
+
+  if (discoveredBackup && dbReady) {
+    return (
+      <MotionConfig reducedMotion="user">
+        <div
+          dir="rtl"
+          className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-4"
         >
-          إعادة المحاولة
-        </button>
-      </div>
+          <div className="w-full max-w-lg rounded-3xl bg-slate-900 border border-slate-700 p-6 shadow-2xl space-y-4 text-right">
+            <div className="flex items-start gap-3">
+              <div className="w-11 h-11 rounded-2xl bg-teal-600/20 border border-teal-500/40 text-teal-300 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div>
+                <h2 className="text-lg font-extrabold text-white">
+                  تم العثور على نسخة احتياطية سابقة
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
+                  اكتشف التطبيق نسخة احتياطية صالحة في مجلد <strong>{discoveredBackup.folderLabel}</strong>. هل ترغب في استعادة بياناتك السابقة الآن؟
+                </p>
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-2xl bg-slate-800/70 border border-slate-700 text-xs space-y-1 leading-relaxed">
+              <div>
+                <span className="text-slate-400">الملف: </span>
+                <strong className="text-white font-mono">{discoveredBackup.fileName}</strong>
+              </div>
+              <div>
+                <span className="text-slate-400">الحجم: </span>
+                <strong className="text-teal-300 font-mono">
+                  {formatStorageBytes(discoveredBackup.sizeBytes)}
+                </strong>
+              </div>
+              <div className="text-slate-300">{discoveredBackup.inspection.summaryText}</div>
+              <div className="text-[11px] text-slate-400 pt-1">
+                لن يتم حذف ملف النسخة الاحتياطية الأصلي بعد الاستعادة.
+              </div>
+            </div>
+
+            {discoveredRestoreError && (
+              <div className="p-3 rounded-xl bg-red-950/70 border border-red-700 text-red-200 text-xs font-bold">
+                {discoveredRestoreError}
+              </div>
+            )}
+
+            <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={restoringDiscovered}
+                onClick={handleConfirmDiscoveredRestore}
+                className="flex-1 py-3 px-4 rounded-xl bg-teal-600 hover:bg-teal-500 text-white text-xs font-extrabold transition disabled:opacity-60"
+              >
+                {restoringDiscovered ? 'جاري التحقق والاستعادة...' : 'نعم، استعادة بياناتي السابقة'}
+              </button>
+              <button
+                type="button"
+                disabled={restoringDiscovered}
+                onClick={() => setDiscoveredBackup(null)}
+                className="py-3 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-xs font-bold transition"
+              >
+                المتابعة كتثبيت جديد
+              </button>
+            </div>
+          </div>
+        </div>
+      </MotionConfig>
     );
   }
 
@@ -771,16 +1008,23 @@ export default function App() {
                 />
               )}
 
-              {currentTabAllowed && currentTab === 'storage-location' && teacher && (
-                <StorageLocationView
-                  onSettingsUpdated={handleSettingsUpdated}
-                />
-              )}
-
-              {currentTabAllowed && currentTab === 'backup' && teacher && (
+              {currentTabAllowed && (currentTab === 'backup' || currentTab === 'storage-location') && teacher && (
                 <BackupSettingsView
                   teacher={teacher}
                   onSettingsUpdated={handleSettingsUpdated}
+                  onBackupFolderChanged={(updatedPrefs) => {
+                    setSafPrefs(updatedPrefs);
+                    if (platformMode === 'android_native') {
+                      const hasValid = Boolean(
+                        updatedPrefs.backupFolderUri &&
+                          updatedPrefs.backupFolderUri.startsWith('content://') &&
+                          updatedPrefs.backupFolderPermissionOk &&
+                          updatedPrefs.backupFolderVerified
+                      );
+                      setSafPermissionWasLost(!hasValid && Boolean(updatedPrefs.backupFolderUri));
+                      setSafGateState(hasValid ? 'verified' : 'required');
+                    }
+                  }}
                 />
               )}
 
@@ -815,17 +1059,6 @@ export default function App() {
 
         {/* Global In-App Alert / Confirm / Toast Host */}
         <AppDialogHost />
-
-        {/* Non-blocking Offline Notice (Local SQLite continues working; only WhatsApp external send requires internet) */}
-        {!isOnline && (
-          <div
-            className="fixed top-16 left-4 z-40 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-600/95 text-white text-[11px] font-bold shadow-md pointer-events-none"
-            dir="rtl"
-          >
-            <WifiOff className="w-3.5 h-3.5 shrink-0" />
-            <span>وضع عدم الاتصال — البيانات محفوظة محليًا</span>
-          </div>
-        )}
 
         {/* Bottom Popup Toast for Double-Back-to-Exit on Home */}
         <AnimatePresence>

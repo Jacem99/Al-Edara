@@ -417,6 +417,7 @@ export async function writeBlobToDirectoryHandle(
 export interface SaveFileResult {
   saved: boolean;
   cancelled?: boolean;
+  isExternal?: boolean;
   mode: 'file_handle' | 'directory' | 'download';
   folderName?: string;
   fileName?: string;
@@ -492,8 +493,9 @@ export async function saveExportedFile(
     playSoundForSavedFile(cleanFileName);
     return {
       saved: nativeRes.saved,
+      isExternal: nativeRes.isExternal,
       mode: 'directory',
-      folderName: 'المستندات / الإدارة (Al-Edara)',
+      folderName: nativeRes.folderLabel,
       fileName: cleanFileName,
     };
   }

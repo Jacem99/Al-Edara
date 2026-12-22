@@ -36,8 +36,7 @@ export const Navbar: React.FC<NavbarProps> = ({
     { id: 'hr-departments', label: 'الأقسام والموظفون' },
     { id: 'files', label: 'الملفات' },
     { id: 'sounds', label: 'الأصوات' },
-    { id: 'storage-location', label: 'مكان التخزين' },
-    { id: 'backup', label: 'النسخ الاحتياطي والإعدادات' },
+    { id: 'backup', label: 'النسخ الاحتياطي' },
     { id: 'about', label: 'About' },
   ].filter((item) => isTabPermitted(item.id, activePermissions));
 

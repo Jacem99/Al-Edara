@@ -42,6 +42,12 @@ import {
   openWhatsAppDirectSafe,
 } from '../services/nativeExternalLauncher';
 import { isCapacitorNativeApp } from '../services/nativeStorage';
+import {
+  formatLateMinutesLabel,
+  getAttendanceStructuredDetails,
+  getHomeworkLabel,
+  summarizeStudentAttendanceNotes,
+} from '../constants/attendanceNotes';
 import { ModernSelect } from './common/ModernSelect';
 import {
   generateStudentReportHtml,
@@ -354,7 +360,32 @@ export const StudentReportView: React.FC<StudentReportViewProps> = ({
         TEACHER_PHONE: teacherPhone,
       });
 
-      return applySignature ? applySenderDepartmentSignature(summaryText) : summaryText;
+      const notesSummary = summarizeStudentAttendanceNotes(data.allAttendance || []);
+      const notesLines: string[] = [];
+      if (notesSummary.presentSessions > 0) {
+        notesLines.push('ملخص ملاحظات الحضور خلال الشهر:');
+        notesLines.push(
+          `▫️ الأدوات: كاملة (${notesSummary.toolsCompleteCount}) | لم يأتي بأدواته كاملة (${notesSummary.missingToolsCount})`
+        );
+        notesLines.push(
+          `▫️ التركيز: كامل (${notesSummary.focusCompleteCount}) | لم يعطِ التركيز الكامل (${notesSummary.lowFocusCount})`
+        );
+        if (notesSummary.unpreparedCount > 0) {
+          notesLines.push(`▫️ التحضير: لم يذاكر حصته السابقة (${notesSummary.unpreparedCount} مرة)`);
+        }
+        if (notesSummary.excellenceCount > 0) {
+          notesLines.push(`▫️ التميز: ${notesSummary.excellenceCount} مرة`);
+        }
+        if (notesSummary.hasRecitationRecords) {
+          notesLines.push(
+            `▫️ التسميع: كاملة (${notesSummary.recitationCompletedCount}) | جزئي (${notesSummary.recitationPartialCount}) | لم يسمّع (${notesSummary.recitationNotMemorizedCount})`
+          );
+        }
+      }
+      const fullText =
+        notesLines.length > 0 ? `${summaryText}\n\n${notesLines.join('\n')}` : summaryText;
+
+      return applySignature ? applySenderDepartmentSignature(fullText) : fullText;
     },
     [centers, selectedMonth, teacher]
   );
@@ -1593,68 +1624,278 @@ export const StudentReportView: React.FC<StudentReportViewProps> = ({
                       <span>سجل الحضور والانضباط للحصص</span>
                     </h3>
 
+                    {(() => {
+                      const notesSummary = summarizeStudentAttendanceNotes(reportData.allAttendance);
+                      if (notesSummary.presentSessions === 0) return null;
+                      return (
+                        <div className="space-y-2">
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                            <div
+                              className={`p-2.5 rounded-xl border text-center ${
+                                notesSummary.missingToolsCount > 0
+                                  ? 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900'
+                                  : 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900'
+                              }`}
+                            >
+                              <div className="text-slate-600 dark:text-slate-300 font-bold">الأدوات</div>
+                              <div
+                                className={`font-extrabold mt-0.5 ${
+                                  notesSummary.missingToolsCount > 0
+                                    ? 'text-red-700 dark:text-red-300'
+                                    : 'text-emerald-700 dark:text-emerald-300'
+                                }`}
+                              >
+                                كاملة: {notesSummary.toolsCompleteCount} · نقص: {notesSummary.missingToolsCount}
+                              </div>
+                            </div>
+                            <div
+                              className={`p-2.5 rounded-xl border text-center ${
+                                notesSummary.lowFocusCount > 0
+                                  ? 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900'
+                                  : 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900'
+                              }`}
+                            >
+                              <div className="text-slate-600 dark:text-slate-300 font-bold">التركيز</div>
+                              <div
+                                className={`font-extrabold mt-0.5 ${
+                                  notesSummary.lowFocusCount > 0
+                                    ? 'text-red-700 dark:text-red-300'
+                                    : 'text-emerald-700 dark:text-emerald-300'
+                                }`}
+                              >
+                                كامل: {notesSummary.focusCompleteCount} · تنبيه: {notesSummary.lowFocusCount}
+                              </div>
+                            </div>
+                            <div
+                              className={`p-2.5 rounded-xl border text-center ${
+                                notesSummary.unpreparedCount > 0
+                                  ? 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900'
+                                  : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700'
+                              }`}
+                            >
+                              <div className="text-slate-600 dark:text-slate-300 font-bold">عدم مذاكرة الحصة السابقة</div>
+                              <div
+                                className={`font-extrabold mt-0.5 ${
+                                  notesSummary.unpreparedCount > 0
+                                    ? 'text-red-700 dark:text-red-300'
+                                    : 'text-slate-600 dark:text-slate-300'
+                                }`}
+                              >
+                                {notesSummary.unpreparedCount} مرة
+                              </div>
+                            </div>
+                            <div
+                              className={`p-2.5 rounded-xl border text-center ${
+                                notesSummary.excellenceCount > 0
+                                  ? 'bg-indigo-50 dark:bg-indigo-950/30 border-indigo-200 dark:border-indigo-900'
+                                  : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700'
+                              }`}
+                            >
+                              <div className="text-slate-600 dark:text-slate-300 font-bold">مرات التميز</div>
+                              <div
+                                className={`font-extrabold mt-0.5 ${
+                                  notesSummary.excellenceCount > 0
+                                    ? 'text-indigo-700 dark:text-indigo-300'
+                                    : 'text-slate-600 dark:text-slate-300'
+                                }`}
+                              >
+                                {notesSummary.excellenceCount} مرة
+                              </div>
+                            </div>
+                          </div>
+                          {notesSummary.totalLateMinutes > 0 && (
+                            <div className="px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-[11px] font-bold text-amber-800 dark:text-amber-300">
+                              إجمالي وقت التأخير: {notesSummary.totalLateMinutes} دقيقة ({notesSummary.lateSessionsCount} حصة)
+                            </div>
+                          )}
+                          {notesSummary.hasRecitationRecords && (
+                            <div className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                              ملخص التسميع: كاملة ({notesSummary.recitationCompletedCount}) · جزئي ({notesSummary.recitationPartialCount}) · لم يسمّع ({notesSummary.recitationNotMemorizedCount})
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+
                     {reportData.allAttendance.length === 0 ? (
                       <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800 text-center text-xs text-slate-500">
                         لا توجد حصص مسجلة في هذا الشهر.
                       </div>
-                    ) : (
-                      <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800">
-                        <table className="w-full text-right text-xs">
-                          <thead className="bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-bold border-b border-slate-200 dark:border-slate-700">
-                            <tr>
-                              <th className="p-3">تاريخ الحصة</th>
-                              <th className="p-3">المجموعة</th>
-                              <th className="p-3 text-center">الحالة</th>
-                              <th className="p-3">وقت الحضور</th>
-                              <th className="p-3">حالة الواجب</th>
-                              <th className="p-3">ملاحظات المدرس</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                            {reportData.allAttendance.map((att: any) => (
-                              <tr key={att.id}>
-                                <td className="p-3 font-bold">{att.lesson_date}</td>
-                                <td className="p-3 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                                  {att.group_name || reportData.student.group_name || '—'}
-                                  {att.group_id !== reportData.student.group_id &&
-                                  att.status === 'present' ? (
-                                    <span className="mr-1 px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 text-[10px] font-bold">
-                                      تعويض
-                                    </span>
-                                  ) : null}
-                                </td>
-                                <td className="p-3 text-center">
-                                  <span
-                                    className={`px-2 py-0.5 rounded text-[11px] font-bold ${
-                                      att.status === 'present'
-                                        ? 'bg-emerald-50 text-emerald-700'
-                                        : 'bg-red-50 text-red-700'
-                                    }`}
-                                  >
-                                    {att.status === 'present'
-                                      ? 'حاضر'
-                                      : att.session_number
-                                      ? `غائب (${getSessionOrdinalLabel(att.session_number)})`
-                                      : 'غائب'}
-                                  </span>
-                                </td>
-                                <td className="p-3">{att.attendance_time || '—'}</td>
-                                <td className="p-3">
-                                  {att.homework_status === 'completed'
-                                    ? 'تم بالكامل'
-                                    : att.homework_status === 'partial'
-                                    ? 'أداء جزئي'
-                                    : 'لم يتم'}
-                                </td>
-                                <td className="p-3 text-slate-500 italic">
-                                  {att.teacher_notes || '—'}
-                                </td>
+                    ) : (() => {
+                      const allAtt = reportData.allAttendance || [];
+                      const showRecitationCol = summarizeStudentAttendanceNotes(allAtt).hasRecitationRecords;
+                      const showExtraCol = allAtt.some((att: any) => {
+                        if (att.status !== 'present') return Boolean(att.teacher_notes?.trim());
+                        return getAttendanceStructuredDetails(att.teacher_notes).customNotes.length > 0;
+                      });
+                      return (
+                        <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800">
+                          <table className="w-full text-center text-xs">
+                            <thead className="bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-bold border-b border-slate-200 dark:border-slate-700">
+                              <tr>
+                                <th className="p-2.5 whitespace-nowrap">تاريخ الحصة</th>
+                                <th className="p-2.5 whitespace-nowrap">المجموعة</th>
+                                <th className="p-2.5 whitespace-nowrap">الحالة</th>
+                                <th className="p-2.5 whitespace-nowrap">الوقت</th>
+                                <th className="p-2.5 whitespace-nowrap">وقت التأخير</th>
+                                <th className="p-2.5 whitespace-nowrap">الواجب</th>
+                                <th className="p-2.5 whitespace-nowrap">الأدوات</th>
+                                <th className="p-2.5 whitespace-nowrap">التركيز</th>
+                                <th className="p-2.5 whitespace-nowrap">التحضير</th>
+                                <th className="p-2.5 whitespace-nowrap">التميز</th>
+                                {showRecitationCol && (
+                                  <th className="p-2.5 whitespace-nowrap">التسميع</th>
+                                )}
+                                {showExtraCol && (
+                                  <th className="p-2.5 whitespace-nowrap">ملاحظات إضافية</th>
+                                )}
                               </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                              {allAtt.map((att: any) => {
+                                const isPresentRow = att.status === 'present';
+                                const details = isPresentRow
+                                  ? getAttendanceStructuredDetails(att.teacher_notes)
+                                  : null;
+                                const lateMins =
+                                  isPresentRow &&
+                                  att.late_minutes !== null &&
+                                  att.late_minutes !== undefined
+                                    ? Math.max(0, Math.round(Number(att.late_minutes) || 0))
+                                    : 0;
+                                const extraText = details
+                                  ? details.customNotes.join(' - ')
+                                  : att.teacher_notes?.trim() || '';
+                                return (
+                                  <tr key={att.id}>
+                                    <td className="p-2.5 font-bold whitespace-nowrap">
+                                      {att.lesson_date}
+                                    </td>
+                                    <td className="p-2.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                                      {att.group_name || reportData.student.group_name || '—'}
+                                      {att.group_id !== reportData.student.group_id &&
+                                      isPresentRow ? (
+                                        <span className="mr-1 px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 text-[10px] font-bold">
+                                          تعويض
+                                        </span>
+                                      ) : null}
+                                    </td>
+                                    <td className="p-2.5">
+                                      <span
+                                        className={`px-2 py-0.5 rounded text-[11px] font-bold whitespace-nowrap ${
+                                          isPresentRow
+                                            ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                            : 'bg-red-50 text-red-700 dark:bg-red-950/60 dark:text-red-300'
+                                        }`}
+                                      >
+                                        {isPresentRow
+                                          ? 'حاضر'
+                                          : att.session_number
+                                          ? `غائب (${getSessionOrdinalLabel(att.session_number)})`
+                                          : 'غائب'}
+                                      </span>
+                                    </td>
+                                    <td className="p-2.5 whitespace-nowrap" dir="ltr">
+                                      {att.attendance_time || '—'}
+                                    </td>
+                                    <td
+                                      className={`p-2.5 text-[11px] whitespace-nowrap ${
+                                        isPresentRow
+                                          ? lateMins > 0
+                                            ? 'text-amber-700 dark:text-amber-300 bg-amber-50/70 dark:bg-amber-950/30 font-bold'
+                                            : 'text-slate-600 dark:text-slate-300 font-semibold'
+                                          : 'text-slate-400'
+                                      }`}
+                                    >
+                                      {formatLateMinutesLabel(att.late_minutes, att.status)}
+                                    </td>
+                                    <td
+                                      className={`p-2.5 whitespace-nowrap ${
+                                        att.homework_status === 'none'
+                                          ? 'text-slate-500 dark:text-slate-400'
+                                          : att.homework_status === 'completed'
+                                          ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
+                                          : 'text-red-700 dark:text-red-400 font-bold'
+                                      }`}
+                                    >
+                                      {getHomeworkLabel(att.homework_status)}
+                                    </td>
+                                    <td
+                                      className={`p-2.5 text-[11px] ${
+                                        details
+                                          ? details.toolsIsAlert
+                                            ? 'text-red-700 dark:text-red-400 bg-red-50/70 dark:bg-red-950/30 font-bold'
+                                            : 'text-emerald-700 dark:text-emerald-400 font-semibold'
+                                          : 'text-slate-400'
+                                      }`}
+                                    >
+                                      {details ? details.toolsLabel : '—'}
+                                    </td>
+                                    <td
+                                      className={`p-2.5 text-[11px] ${
+                                        details
+                                          ? details.focusIsAlert
+                                            ? 'text-black dark:text-white font-bold'
+                                            : 'text-emerald-700 dark:text-emerald-400 font-semibold'
+                                          : 'text-slate-400'
+                                      }`}
+                                    >
+                                      {details ? details.focusLabel : '—'}
+                                    </td>
+                                    <td
+                                      className={`p-2.5 text-[11px] ${
+                                        details?.preparationIsAlert
+                                          ? 'text-red-700 dark:text-red-400 bg-red-50/70 dark:bg-red-950/30 font-bold'
+                                          : details?.preparationStatus === 'studied'
+                                          ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
+                                          : 'text-slate-400'
+                                      }`}
+                                    >
+                                      {details?.preparationLabel || '—'}
+                                    </td>
+                                    <td
+                                      className={`p-2.5 text-[11px] whitespace-nowrap ${
+                                        details?.excellenceLabel
+                                          ? 'text-indigo-700 dark:text-indigo-300 bg-indigo-50/70 dark:bg-indigo-950/30 font-bold'
+                                          : 'text-slate-400'
+                                      }`}
+                                    >
+                                      {details?.excellenceLabel ? 'متميز 🌟👏' : '—'}
+                                    </td>
+                                    {showRecitationCol && (
+                                      <td
+                                        className={`p-2.5 text-[11px] ${
+                                          details?.recitationStatus === 'not_memorized'
+                                            ? 'text-red-700 dark:text-red-400 font-bold'
+                                            : details?.recitationStatus === 'partial'
+                                            ? 'text-amber-700 dark:text-amber-300 font-bold'
+                                            : details?.recitationStatus === 'completed'
+                                            ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
+                                            : 'text-slate-500'
+                                        }`}
+                                      >
+                                        {details?.recitationLabel || '—'}
+                                      </td>
+                                    )}
+                                    {showExtraCol && (
+                                      <td
+                                        className={`p-2.5 text-[11px] ${
+                                          isPresentRow
+                                            ? 'text-slate-600 dark:text-slate-300'
+                                            : 'text-red-700 dark:text-red-400 font-semibold'
+                                        }`}
+                                      >
+                                        {extraText || '—'}
+                                      </td>
+                                    )}
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   {/* Section 3: Financials */}

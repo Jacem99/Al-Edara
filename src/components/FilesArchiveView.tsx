@@ -210,6 +210,9 @@ export const FilesArchiveView: React.FC<FilesArchiveViewProps> = ({ teacher }) =
       ]);
 
       setCenters(cList);
+      if (cList.length === 1 && Number(selectedCenterId) !== cList[0].id) {
+        setSelectedCenterId(cList[0].id);
+      }
       setGroups(gList);
       setSubjects(subList);
       setActiveStudents(sActive);

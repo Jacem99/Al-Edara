@@ -394,6 +394,9 @@ export const PaymentsInvoicesView: React.FC<PaymentsInvoicesViewProps> = ({ teac
       const gList = await getGroups();
       const sList = await getStudents();
       setCenters(cList);
+      if (cList.length === 1 && Number(selectedCenterId) !== cList[0].id) {
+        setSelectedCenterId(cList[0].id);
+      }
       setGroups(gList);
       setStudents(sList);
 
@@ -508,7 +511,7 @@ export const PaymentsInvoicesView: React.FC<PaymentsInvoicesViewProps> = ({ teac
   }, [isUnpaidModalOpen, unpaidCenterId, unpaidGroupId, unpaidMonth, unpaidVersion]);
 
   const handleOpenUnpaidModal = () => {
-    setUnpaidCenterId('');
+    setUnpaidCenterId(centers.length === 1 ? centers[0].id : '');
     setUnpaidGroupId('');
     setUnpaidMonth('all');
     setIsUnpaidModalOpen(true);

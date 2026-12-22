@@ -39,6 +39,11 @@ import {
   type HrTablesSnapshot,
 } from './backupHelpers';
 import {
+  isValidSqliteMagicHeader,
+  validateOpenDatabaseSchema,
+  verifyBackupChecksum,
+} from './backupSchemaValidator';
+import {
   NATIVE_SQLITE_DB_NAME,
   NativeSqliteAdapter,
   createNativeSqliteAdapter,
@@ -130,7 +135,7 @@ function notifyOtherTabsOfDbUpdate(updatedAt: number) {
   } catch (_) {}
 }
 
-async function getSqlEngine(): Promise<SqlJsStatic> {
+export async function getSqlEngine(): Promise<SqlJsStatic> {
   if (isCapacitorNativeApp()) {
     throw new Error('محرك sql.js محظور على نظام Android؛ يعمل التطبيق عبر SQLite الأصلية فقط.');
   }
@@ -988,7 +993,8 @@ async function persistBinaryEverywhere(
   let emergencySaved = false;
   if (nativeOk || idbOk || opfsOk) {
     clearEmergencyMirrorFromLocalStorage();
-  } else {
+  } else if (!isNative) {
+    // Web Preview last-resort fallback only; never used on Android Native SQLite
     emergencySaved = saveEmergencyMirrorToLocalStorage(binary, commitTimestamp);
   }
 
@@ -2713,7 +2719,23 @@ async function openAndMigrateSqlJsDatabase(): Promise<Database> {
           source: 'idb',
         });
       }
-      if (localStorageMirror && localStorageMirror.bytes.length >= 16) {
+      const hasHealthyPrimaryWebCandidate = Boolean(
+        (nativeResult && nativeResult.bytes.length >= 16) ||
+        (linkedFileResult && linkedFileResult.bytes.length >= 16) ||
+        (opfsResult && opfsResult.bytes.length >= 16) ||
+        (idbBinary && idbBinary.length >= 16)
+      );
+      const idbHasRealTimestamp = Number(idbMeta?.updatedAt || 0) > 1000000000000;
+      const emergencyMirrorIsNewerThanKnownIdb =
+        localStorageMirror &&
+        idbHasRealTimestamp &&
+        localStorageMirror.updatedAt > Number(idbMeta?.updatedAt || 0);
+
+      if (
+        localStorageMirror &&
+        localStorageMirror.bytes.length >= 16 &&
+        (!hasHealthyPrimaryWebCandidate || emergencyMirrorIsNewerThanKnownIdb)
+      ) {
         candidates.push({
           bytes: localStorageMirror.bytes,
           updatedAt: localStorageMirror.updatedAt || 1,
@@ -3007,6 +3029,35 @@ export async function exportSqliteBinary(): Promise<Uint8Array> {
 }
 
 /**
+ * Verifies a candidate SQLite binary file inside Native Android isolated staging
+ * without touching the active database. Throws if corrupt, foreign, or future-schema.
+ */
+export async function verifyNativeBackupBytes(
+  candidateBytes: Uint8Array,
+  requiredTables: readonly string[] = ALL_BACKUP_TABLES,
+  expectedChecksum?: string | null
+): Promise<{
+  schemaVersion: number;
+  tableCounts: Record<string, number>;
+  totalRecords: number;
+  verifiedTablesCount: number;
+  isLegacyPreV3: boolean;
+  checksum: string;
+  checksumStatus: 'verified' | 'unavailable' | 'mismatch';
+  warnings: string[];
+}> {
+  if (!isCapacitorNativeApp()) {
+    throw new Error('فحص Staging الأصلي مخصص لبيئة Android Native فقط.');
+  }
+  await getDatabase();
+  return getNativeSqliteAdapter().verifyBackupBytesInStaging(
+    candidateBytes,
+    requiredTables,
+    expectedChecksum
+  );
+}
+
+/**
  * Exports complete JSON backup with metadata, tables (core + HR/Payroll), and optional password hash
  */
 export async function exportCompleteBackupArchive(password?: string): Promise<string> {
@@ -3126,6 +3177,122 @@ async function detectPreV3BinaryOnSqlJs(db: Database): Promise<boolean> {
 }
 
 /**
+ * Restores a verified SQLite backup staged directly on disk by the native Android SAF plugin
+ * (`BackupSchedulerPlugin.stageAndInspectSafBackup`) without loading the database into JS RAM or Base64.
+ */
+export async function restoreFromStagedSafFile(
+  stagedRelativePath: string,
+  options?: RestoreBackupOptions
+): Promise<RestoreBackupResult> {
+  if (!isCapacitorNativeApp()) {
+    throw new Error('استعادة ملف SAF المؤقت متاحة على تطبيق Android فقط.');
+  }
+  const legacyHrPolicy = options?.legacyHrPolicy ?? 'preserve_existing';
+
+  return withDbLock(async () => {
+    await getDatabase();
+    const nativeAdapter = getNativeSqliteAdapter();
+    const preservedHrSnapshot: HrTablesSnapshot | undefined =
+      legacyHrPolicy === 'preserve_existing'
+        ? await nativeAdapter.captureActiveHrSnapshot()
+        : undefined;
+    const preservedStoragePrefs = await dbQueryOne<Record<string, any>>(
+      'SELECT * FROM app_storage_preferences WHERE id = 1'
+    );
+    const preservedScheduleSettings = await dbQueryOne<Record<string, any>>(
+      'SELECT * FROM backup_schedule_settings WHERE id = 1'
+    );
+
+    const reapplyLocalPrefsStrict = async () => {
+      if (preservedStoragePrefs) {
+        await dbRun(
+          `INSERT OR REPLACE INTO app_storage_preferences (
+            id, setup_completed, storage_mode, backup_folder_label, backup_folder_uri,
+            last_backup_at, last_backup_size, last_backup_name, setup_completed_at,
+            backup_folder_verified, backup_folder_permission_ok,
+            backup_folder_last_checked_at, backup_folder_error, updated_at
+          ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'))`,
+          [
+            Number(preservedStoragePrefs.setup_completed ?? 0),
+            String(preservedStoragePrefs.storage_mode || 'internal'),
+            preservedStoragePrefs.backup_folder_label ?? null,
+            preservedStoragePrefs.backup_folder_uri ?? null,
+            preservedStoragePrefs.last_backup_at ?? null,
+            preservedStoragePrefs.last_backup_size ?? null,
+            preservedStoragePrefs.last_backup_name ?? null,
+            preservedStoragePrefs.setup_completed_at ?? null,
+            Number(preservedStoragePrefs.backup_folder_verified ?? 0) === 1 ? 1 : 0,
+            Number(preservedStoragePrefs.backup_folder_permission_ok ?? 0) === 1 ? 1 : 0,
+            preservedStoragePrefs.backup_folder_last_checked_at ?? null,
+            preservedStoragePrefs.backup_folder_error ?? null,
+          ]
+        );
+      }
+      if (preservedScheduleSettings) {
+        await dbRun(
+          `INSERT OR REPLACE INTO backup_schedule_settings (
+            id, enabled, frequency, last_backup_at, next_backup_at,
+            last_backup_status, last_backup_error, backup_schema_version, updated_at
+          ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'))`,
+          [
+            Number(preservedScheduleSettings.enabled ?? 0) === 1 ? 1 : 0,
+            String(preservedScheduleSettings.frequency || 'disabled'),
+            preservedScheduleSettings.last_backup_at ?? null,
+            preservedScheduleSettings.next_backup_at ?? null,
+            preservedScheduleSettings.last_backup_status ?? null,
+            preservedScheduleSettings.last_backup_error ?? null,
+            preservedScheduleSettings.backup_schema_version ?? null,
+          ]
+        );
+      }
+    };
+
+    const res = await nativeAdapter.restoreFromNativeStagedFile(stagedRelativePath, {
+      contextLabel: 'نسخة مجلد SAF الاحتياطية',
+      expectedChecksum: options?.expectedChecksum ?? null,
+      preservedHrSnapshot,
+      legacyHrPolicy,
+      reapplyLocalPrefs: reapplyLocalPrefsStrict,
+    });
+
+    nativeMigrationsCompleted = true;
+    lastNativeSectionSignatures.clear();
+    localDbUpdatedAt = Date.now();
+    lastSavedIso = new Date(localDbUpdatedAt).toISOString();
+    const postCommitWarnings: string[] = [];
+    try {
+      await persistAllSectionFiles(undefined, true);
+    } catch (mirrorErr: any) {
+      postCommitWarnings.push(
+        `نجحت استعادة قاعدة البيانات الأساسية، لكن تعذر تحديث بعض ملفات النسخ الثانوية (${mirrorErr?.message || 'خطأ غير معروف'}).`
+      );
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('al-edara-db-synced', {
+          detail: { updatedAt: localDbUpdatedAt, source: 'restore-saf' },
+        })
+      );
+    }
+
+    const baseMessage = res.preservedHrTables
+      ? `تمت استعادة النسخة من مجلد النسخ الاحتياطي بنجاح مع الحفاظ على بيانات الأقسام والرواتب الحالية (${res.preservedHrRecordCount} سجل).`
+      : 'تمت استعادة قاعدة البيانات الكاملة من مجلد النسخ الاحتياطي بنجاح تام بعد التحقق من سلامتها.';
+    return {
+      success: true,
+      message: postCommitWarnings.length > 0 ? `${baseMessage} (${postCommitWarnings[0]})` : baseMessage,
+      recordCount: res.studentCount,
+      preservedHrTables: res.preservedHrTables,
+      preservedHrRecordCount: res.preservedHrRecordCount,
+      isLegacyPreV3Backup: res.isLegacyPreV3Backup,
+      checksumStatus: res.checksumStatus ?? (options?.expectedChecksum ? 'verified' : 'unavailable'),
+      checksum: res.checksum,
+      warnings: postCommitWarnings.length > 0 ? postCommitWarnings : undefined,
+    };
+  });
+}
+
+/**
  * Restores a SQLite database from either raw Uint8Array (.db) or JSON backup.
  * Defaults to legacyHrPolicy: 'preserve_existing' so restoring pre-v3 backups
  * never silently wipes existing HR/Payroll data.
@@ -3145,6 +3312,56 @@ export async function restoreCompleteBackup(
         legacyHrPolicy === 'preserve_existing'
           ? await nativeAdapter.captureActiveHrSnapshot()
           : undefined;
+      const preservedStoragePrefs = await dbQueryOne<Record<string, any>>(
+        'SELECT * FROM app_storage_preferences WHERE id = 1'
+      );
+      const preservedScheduleSettings = await dbQueryOne<Record<string, any>>(
+        'SELECT * FROM backup_schedule_settings WHERE id = 1'
+      );
+
+      const restoreLocalStoragePrefsOnNative = async () => {
+        if (preservedStoragePrefs) {
+          await dbRun(
+            `INSERT OR REPLACE INTO app_storage_preferences (
+              id, setup_completed, storage_mode, backup_folder_label, backup_folder_uri,
+              last_backup_at, last_backup_size, last_backup_name, setup_completed_at,
+              backup_folder_verified, backup_folder_permission_ok,
+              backup_folder_last_checked_at, backup_folder_error, updated_at
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'))`,
+            [
+              Number(preservedStoragePrefs.setup_completed ?? 0),
+              String(preservedStoragePrefs.storage_mode || 'internal'),
+              preservedStoragePrefs.backup_folder_label ?? null,
+              preservedStoragePrefs.backup_folder_uri ?? null,
+              preservedStoragePrefs.last_backup_at ?? null,
+              preservedStoragePrefs.last_backup_size ?? null,
+              preservedStoragePrefs.last_backup_name ?? null,
+              preservedStoragePrefs.setup_completed_at ?? null,
+              Number(preservedStoragePrefs.backup_folder_verified ?? 0) === 1 ? 1 : 0,
+              Number(preservedStoragePrefs.backup_folder_permission_ok ?? 0) === 1 ? 1 : 0,
+              preservedStoragePrefs.backup_folder_last_checked_at ?? null,
+              preservedStoragePrefs.backup_folder_error ?? null,
+            ]
+          );
+        }
+        if (preservedScheduleSettings) {
+          await dbRun(
+            `INSERT OR REPLACE INTO backup_schedule_settings (
+              id, enabled, frequency, last_backup_at, next_backup_at,
+              last_backup_status, last_backup_error, backup_schema_version, updated_at
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'))`,
+            [
+              Number(preservedScheduleSettings.enabled ?? 0) === 1 ? 1 : 0,
+              String(preservedScheduleSettings.frequency || 'disabled'),
+              preservedScheduleSettings.last_backup_at ?? null,
+              preservedScheduleSettings.next_backup_at ?? null,
+              preservedScheduleSettings.last_backup_status ?? null,
+              preservedScheduleSettings.last_backup_error ?? null,
+              preservedScheduleSettings.backup_schema_version ?? null,
+            ]
+          );
+        }
+      };
 
       if (fileContent instanceof Uint8Array) {
         const res = await nativeAdapter.atomicReplaceNativeDatabase(fileContent, {
@@ -3152,12 +3369,21 @@ export async function restoreCompleteBackup(
           contextLabel: 'ملف قاعدة بيانات SQLite (.db)',
           preservedHrSnapshot,
           legacyHrPolicy,
+          expectedChecksum: options?.expectedChecksum ?? null,
+          reapplyLocalPrefs: restoreLocalStoragePrefsOnNative,
         });
         nativeMigrationsCompleted = true;
         lastNativeSectionSignatures.clear();
         localDbUpdatedAt = Date.now();
         lastSavedIso = new Date(localDbUpdatedAt).toISOString();
-        await persistAllSectionFiles(undefined, true);
+        const postCommitWarnings: string[] = [];
+        try {
+          await persistAllSectionFiles(undefined, true);
+        } catch (mirrorErr: any) {
+          postCommitWarnings.push(
+            `نجحت استعادة قاعدة البيانات الأساسية، لكن تعذر تحديث بعض ملفات النسخ الثانوية (${mirrorErr?.message || 'خطأ غير معروف'}).`
+          );
+        }
         if (typeof window !== 'undefined') {
           window.dispatchEvent(
             new CustomEvent('al-edara-db-synced', {
@@ -3165,15 +3391,19 @@ export async function restoreCompleteBackup(
             })
           );
         }
+        const baseMessage = res.preservedHrTables
+          ? `تم استعادة قاعدة بيانات SQLite الأصلية بنجاح مع الحفاظ على بيانات الأقسام والرواتب الحالية (${res.preservedHrRecordCount} سجل).`
+          : 'تم استعادة قاعدة بيانات SQLite الأصلية بنجاح تام، وحفظها بشكل دائم على الجهاز.';
         return {
           success: true,
-          message: res.preservedHrTables
-            ? `تم استعادة قاعدة بيانات SQLite الأصلية بنجاح مع الحفاظ على بيانات الأقسام والرواتب الحالية (${res.preservedHrRecordCount} سجل).`
-            : 'تم استعادة قاعدة بيانات SQLite الأصلية بنجاح تام، وحفظها بشكل دائم على الجهاز.',
+          message: postCommitWarnings.length > 0 ? `${baseMessage} (${postCommitWarnings[0]})` : baseMessage,
           recordCount: res.studentCount,
           preservedHrTables: res.preservedHrTables,
           preservedHrRecordCount: res.preservedHrRecordCount,
           isLegacyPreV3Backup: res.isLegacyPreV3Backup,
+          checksumStatus: res.checksumStatus,
+          checksum: res.checksum,
+          warnings: postCommitWarnings.length > 0 ? postCommitWarnings : undefined,
         };
       }
 
@@ -3188,12 +3418,24 @@ export async function restoreCompleteBackup(
         }
       }
 
+      if (
+        typeof payload.schemaVersion === 'number' &&
+        Number.isFinite(payload.schemaVersion) &&
+        payload.schemaVersion > CURRENT_SCHEMA_VERSION
+      ) {
+        throw new Error(
+          `هذا الملف من إصدار أحدث للتطبيق (الإصدار ${payload.schemaVersion})؛ يرجى تحديث التطبيق قبل استعادة النسخة.`
+        );
+      }
+
       let restoredStats: {
         studentCount: number;
         verifiedCounts: Record<string, number>;
         isLegacyPreV3Backup: boolean;
         preservedHrTables: boolean;
         preservedHrRecordCount: number;
+        checksum?: string;
+        checksumStatus?: 'verified' | 'unavailable' | 'mismatch';
       };
       if (payload.sqliteBase64) {
         const binaryStr = atob(payload.sqliteBase64);
@@ -3206,12 +3448,15 @@ export async function restoreCompleteBackup(
           contextLabel: 'أرشيف JSON المضمن',
           preservedHrSnapshot,
           legacyHrPolicy,
+          expectedChecksum: options?.expectedChecksum ?? null,
+          reapplyLocalPrefs: restoreLocalStoragePrefsOnNative,
         });
       } else if (payload.tables && typeof payload.tables === 'object') {
         restoredStats = await nativeAdapter.atomicRestoreFromTablesSnapshot(payload.tables, {
           schemaVersion: payload.schemaVersion,
           preservedHrSnapshot,
           legacyHrPolicy,
+          reapplyLocalPrefs: restoreLocalStoragePrefsOnNative,
         });
       } else {
         throw new Error('محتوى النسخة الاحتياطية فارغ أو تالف');
@@ -3221,7 +3466,14 @@ export async function restoreCompleteBackup(
       lastNativeSectionSignatures.clear();
       localDbUpdatedAt = Date.now();
       lastSavedIso = new Date(localDbUpdatedAt).toISOString();
-      await persistAllSectionFiles(undefined, true);
+      const postCommitWarnings: string[] = [];
+      try {
+        await persistAllSectionFiles(undefined, true);
+      } catch (mirrorErr: any) {
+        postCommitWarnings.push(
+          `نجحت استعادة قاعدة البيانات الأساسية، لكن تعذر تحديث بعض ملفات النسخ الثانوية (${mirrorErr?.message || 'خطأ غير معروف'}).`
+        );
+      }
       if (typeof window !== 'undefined') {
         window.dispatchEvent(
           new CustomEvent('al-edara-db-synced', {
@@ -3230,15 +3482,19 @@ export async function restoreCompleteBackup(
         );
       }
 
+      const baseMessage = restoredStats.preservedHrTables
+        ? `تم استعادة جميع البيانات في قاعدة SQLite الأصلية مع الحفاظ على بيانات الأقسام والرواتب الحالية (${restoredStats.preservedHrRecordCount} سجل).`
+        : 'تم استعادة جميع البيانات في قاعدة SQLite الأصلية بنجاح تام.';
       return {
         success: true,
-        message: restoredStats.preservedHrTables
-          ? `تم استعادة جميع البيانات في قاعدة SQLite الأصلية مع الحفاظ على بيانات الأقسام والرواتب الحالية (${restoredStats.preservedHrRecordCount} سجل).`
-          : 'تم استعادة جميع البيانات في قاعدة SQLite الأصلية بنجاح تام.',
+        message: postCommitWarnings.length > 0 ? `${baseMessage} (${postCommitWarnings[0]})` : baseMessage,
         recordCount: payload.recordCount || restoredStats.studentCount,
         preservedHrTables: restoredStats.preservedHrTables,
         preservedHrRecordCount: restoredStats.preservedHrRecordCount,
         isLegacyPreV3Backup: restoredStats.isLegacyPreV3Backup,
+        checksumStatus: restoredStats.checksumStatus,
+        checksum: restoredStats.checksum,
+        warnings: postCommitWarnings.length > 0 ? postCommitWarnings : undefined,
       };
     }
 
@@ -3253,14 +3509,65 @@ export async function restoreCompleteBackup(
       preservedHrSnapshot = await captureHrTablesSnapshot(activeExecutor);
     }
 
+    const { directExecutor: activePrefExecutor } = createLocalSqlJsExecutor(currentDb);
+    const preservedStoragePrefs = await activePrefExecutor.queryOne<Record<string, any>>(
+      'SELECT * FROM app_storage_preferences WHERE id = 1'
+    );
+    const preservedScheduleSettings = await activePrefExecutor.queryOne<Record<string, any>>(
+      'SELECT * FROM backup_schedule_settings WHERE id = 1'
+    );
+
+    const reapplyWebStoragePrefs = (targetDb: Database) => {
+      if (preservedStoragePrefs) {
+        targetDb.run(
+          `INSERT OR REPLACE INTO app_storage_preferences (
+            id, setup_completed, storage_mode, backup_folder_label, backup_folder_uri,
+            last_backup_at, last_backup_size, last_backup_name, setup_completed_at,
+            backup_folder_verified, backup_folder_permission_ok,
+            backup_folder_last_checked_at, backup_folder_error, updated_at
+          ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'))`,
+          [
+            Number(preservedStoragePrefs.setup_completed ?? 0),
+            String(preservedStoragePrefs.storage_mode || 'internal'),
+            preservedStoragePrefs.backup_folder_label ?? null,
+            preservedStoragePrefs.backup_folder_uri ?? null,
+            preservedStoragePrefs.last_backup_at ?? null,
+            preservedStoragePrefs.last_backup_size ?? null,
+            preservedStoragePrefs.last_backup_name ?? null,
+            preservedStoragePrefs.setup_completed_at ?? null,
+            Number(preservedStoragePrefs.backup_folder_verified ?? 0) === 1 ? 1 : 0,
+            Number(preservedStoragePrefs.backup_folder_permission_ok ?? 0) === 1 ? 1 : 0,
+            preservedStoragePrefs.backup_folder_last_checked_at ?? null,
+            preservedStoragePrefs.backup_folder_error ?? null,
+          ]
+        );
+      }
+      if (preservedScheduleSettings) {
+        targetDb.run(
+          `INSERT OR REPLACE INTO backup_schedule_settings (
+            id, enabled, frequency, last_backup_at, next_backup_at,
+            last_backup_status, last_backup_error, backup_schema_version, updated_at
+          ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'))`,
+          [
+            Number(preservedScheduleSettings.enabled ?? 0) === 1 ? 1 : 0,
+            String(preservedScheduleSettings.frequency || 'disabled'),
+            preservedScheduleSettings.last_backup_at ?? null,
+            preservedScheduleSettings.next_backup_at ?? null,
+            preservedScheduleSettings.last_backup_status ?? null,
+            preservedScheduleSettings.last_backup_error ?? null,
+            preservedScheduleSettings.backup_schema_version ?? null,
+          ]
+        );
+      }
+    };
+
+    const previousBytes = currentDb.export();
     try {
-      const currentBytes = currentDb.export();
-      await Promise.allSettled([
-        saveBinaryToIDB(currentBytes, IDB_KEY_AUTOBACKUP),
-        saveNativePreRestoreSafetyBackup(currentBytes),
-      ]);
-    } catch (err) {
-      console.warn('Could not save safety backup, proceeding with caution', err);
+      await saveBinaryToIDB(previousBytes, IDB_KEY_AUTOBACKUP);
+    } catch (err: any) {
+      throw new Error(
+        `تعذر حفظ نسخة الأمان التلقائية في IndexedDB قبل الاستعادة (${err?.message || 'خطأ غير معروف'})؛ تم إيقاف الاستعادة حمايةً للبيانات.`
+      );
     }
 
     const SQL = await getSqlEngine();
@@ -3268,25 +3575,23 @@ export async function restoreCompleteBackup(
     if (fileContent instanceof Uint8Array) {
       let testDb: Database | null = null;
       try {
-        const headerStr = String.fromCharCode(...fileContent.subarray(0, 15));
-        if (headerStr !== 'SQLite format 3') {
-          throw new Error('الملف المحدد ليس ملف قاعدة بيانات SQLite صالح');
+        if (!isValidSqliteMagicHeader(fileContent)) {
+          throw new Error('الملف المحدد ليس ملف قاعدة بيانات SQLite صالح (ترويسة SQLite format 3 غير صحيحة).');
         }
+        const checksumCheck = verifyBackupChecksum(fileContent, options?.expectedChecksum);
 
         testDb = new SQL.Database(fileContent);
         const integrity = testDb.exec('PRAGMA integrity_check;');
-        if (!integrity.length || integrity[0].values[0][0] !== 'ok') {
+        if (!integrity.length || String(integrity[0].values[0][0] ?? '').toLowerCase() !== 'ok') {
           throw new Error('فحص سلامة قاعدة البيانات أظهر أخطاء أو تلف في الملف');
         }
 
-        const tablesCheck = testDb.exec("SELECT name FROM sqlite_master WHERE type='table';");
-        const foundTables = tablesCheck.length > 0 ? tablesCheck[0].values.map((v) => v[0]) : [];
-        if (!foundTables.includes('students') || !foundTables.includes('teachers_settings')) {
-          throw new Error('الملف لا يحتوي على جداول نظام الإدارة المطلوبة');
-        }
+        const { directExecutor: preExecutor, runInTx: preRunInTx } = createLocalSqlJsExecutor(testDb);
+        const preSchemaReport = await validateOpenDatabaseSchema(preExecutor, 'ملف الاستعادة');
+        const isLegacyPreV3Backup = preSchemaReport.isLegacyPreV3;
 
-        const isLegacyPreV3Backup = await detectPreV3BinaryOnSqlJs(testDb);
-        await runMigrationsOnDatabase(testDb);
+        await applyStructuredMigrations(preRunInTx, preExecutor);
+        reapplyWebStoragePrefs(testDb);
 
         let preservedHrTables = false;
         let preservedHrRecordCount = 0;
@@ -3296,31 +3601,42 @@ export async function restoreCompleteBackup(
           preservedHrSnapshot &&
           hasAnyRowsInSnapshot(preservedHrSnapshot)
         ) {
-          const { runInTx } = createLocalSqlJsExecutor(testDb);
-          const mergeRes = await runInTx((tx) =>
+          const mergeRes = await preRunInTx((tx) =>
             mergePreservedHrSnapshotInTx(tx, preservedHrSnapshot!)
           );
           preservedHrTables = mergeRes.mergedCount > 0;
           preservedHrRecordCount = mergeRes.mergedCount;
         }
 
-        const { directExecutor: testExecutor } = createLocalSqlJsExecutor(testDb);
-        await assertForeignKeyIntegrity(testExecutor, 'restore binary');
+        await validateOpenDatabaseSchema(preExecutor, 'ملف الاستعادة (بعد الترحيل)');
+        await assertForeignKeyIntegrity(preExecutor, 'restore binary');
 
         const countResult = testDb.exec('SELECT count(*) FROM students;');
         const studentCount = countResult.length > 0 ? Number(countResult[0].values[0][0]) : 0;
 
         const finalizedDb = testDb;
         testDb = null;
-        if (sqlDatabase) {
-          sqlDatabase.close();
-        }
+        const previousDbRef = sqlDatabase;
         sqlDatabase = finalizedDb;
+        try {
+          await enqueuePersist(finalizedDb.export(), { awaitAllMirrors: true });
+          if (previousDbRef) {
+            previousDbRef.close();
+          }
+        } catch (persistErr) {
+          try {
+            finalizedDb.close();
+          } catch {
+            // ignore close error
+          }
+          sqlDatabase = previousDbRef || new SQL.Database(previousBytes);
+          throw persistErr;
+        }
+
         lastOpfsSectionSignatures.clear();
         lastAppFolderSectionSignatures.clear();
         lastServerSectionSignatures.clear();
         lastNativeSectionSignatures.clear();
-        await enqueuePersist(finalizedDb.export(), { awaitAllMirrors: true });
         if (typeof window !== 'undefined') {
           window.dispatchEvent(
             new CustomEvent('al-edara-db-synced', {
@@ -3338,6 +3654,8 @@ export async function restoreCompleteBackup(
           preservedHrTables,
           preservedHrRecordCount,
           isLegacyPreV3Backup,
+          checksumStatus: checksumCheck.checksumStatus,
+          checksum: checksumCheck.checksum,
         };
       } catch (e: any) {
         if (testDb) {
@@ -3366,6 +3684,16 @@ export async function restoreCompleteBackup(
         }
       }
 
+      if (
+        typeof payload.schemaVersion === 'number' &&
+        Number.isFinite(payload.schemaVersion) &&
+        payload.schemaVersion > CURRENT_SCHEMA_VERSION
+      ) {
+        throw new Error(
+          `هذا الملف من إصدار أحدث للتطبيق (الإصدار ${payload.schemaVersion})؛ يرجى تحديث التطبيق قبل استعادة النسخة.`
+        );
+      }
+
       let isLegacyPreV3Backup = false;
       let preservedHrTables = false;
       let preservedHrRecordCount = 0;
@@ -3377,22 +3705,35 @@ export async function restoreCompleteBackup(
           bytes[i] = binaryStr.charCodeAt(i);
         }
 
+        if (!isValidSqliteMagicHeader(bytes)) {
+          throw new Error('بيانات sqliteBase64 المضمنة في ملف JSON ليست قاعدة بيانات SQLite صالحة.');
+        }
+        verifyBackupChecksum(bytes, options?.expectedChecksum);
+
         restoredDb = new SQL.Database(bytes);
-        isLegacyPreV3Backup = await detectPreV3BinaryOnSqlJs(restoredDb);
-        await runMigrationsOnDatabase(restoredDb);
+        const preInteg = restoredDb.exec('PRAGMA integrity_check;');
+        if (!preInteg.length || String(preInteg[0].values[0][0] ?? '').toLowerCase() !== 'ok') {
+          throw new Error('بيانات sqliteBase64 المضمنة تالفة وفشلت فحص integrity_check قبل الترحيل.');
+        }
+
+        const { directExecutor: preJsonExec, runInTx: preJsonTx } = createLocalSqlJsExecutor(restoredDb);
+        const preSchemaReport = await validateOpenDatabaseSchema(preJsonExec, 'أرشيف JSON المضمن');
+        isLegacyPreV3Backup = preSchemaReport.isLegacyPreV3;
+
+        await applyStructuredMigrations(preJsonTx, preJsonExec);
         if (
           isLegacyPreV3Backup &&
           legacyHrPolicy === 'preserve_existing' &&
           preservedHrSnapshot &&
           hasAnyRowsInSnapshot(preservedHrSnapshot)
         ) {
-          const { runInTx } = createLocalSqlJsExecutor(restoredDb);
-          const mergeRes = await runInTx((tx) =>
+          const mergeRes = await preJsonTx((tx) =>
             mergePreservedHrSnapshotInTx(tx, preservedHrSnapshot!)
           );
           preservedHrTables = mergeRes.mergedCount > 0;
           preservedHrRecordCount = mergeRes.mergedCount;
         }
+        await validateOpenDatabaseSchema(preJsonExec, 'أرشيف JSON المضمن (بعد الترحيل)');
       } else if (payload.tables && typeof payload.tables === 'object') {
         restoredDb = new SQL.Database();
         await runMigrationsOnDatabase(restoredDb);
@@ -3440,17 +3781,29 @@ export async function restoreCompleteBackup(
       const { directExecutor: restoredExecutor } = createLocalSqlJsExecutor(restoredDb);
       await assertForeignKeyIntegrity(restoredExecutor, 'restore json');
 
+      reapplyWebStoragePrefs(restoredDb);
       const finalizedDb = restoredDb;
       restoredDb = null;
-      if (sqlDatabase) {
-        sqlDatabase.close();
-      }
+      const previousDbRef = sqlDatabase;
       sqlDatabase = finalizedDb;
+      try {
+        await enqueuePersist(finalizedDb.export(), { awaitAllMirrors: true });
+        if (previousDbRef) {
+          previousDbRef.close();
+        }
+      } catch (persistErr) {
+        try {
+          finalizedDb.close();
+        } catch {
+          // ignore close error
+        }
+        sqlDatabase = previousDbRef || new SQL.Database(previousBytes);
+        throw persistErr;
+      }
       lastOpfsSectionSignatures.clear();
       lastAppFolderSectionSignatures.clear();
       lastServerSectionSignatures.clear();
       lastNativeSectionSignatures.clear();
-      await enqueuePersist(finalizedDb.export(), { awaitAllMirrors: true });
       if (typeof window !== 'undefined') {
         window.dispatchEvent(
           new CustomEvent('al-edara-db-synced', {
@@ -3489,19 +3842,17 @@ export async function restoreCompleteBackup(
 export async function rollbackToSafetyBackup(): Promise<boolean> {
   return withDbLock(async () => {
     if (isCapacitorNativeApp()) {
-      const safetyBinary = await loadNativePreRestoreSafetyBackup();
-      if (!safetyBinary) return false;
-
       const nativeAdapter = getNativeSqliteAdapter();
-      await nativeAdapter.atomicReplaceNativeDatabase(safetyBinary, {
-        savePreRestoreBackup: false,
-        contextLabel: 'نسخة الأمان السابقة',
-      });
+      await nativeAdapter.restoreFromNativeSafetyFileDirect();
       nativeMigrationsCompleted = true;
       lastNativeSectionSignatures.clear();
       localDbUpdatedAt = Date.now();
       lastSavedIso = new Date(localDbUpdatedAt).toISOString();
-      await persistAllSectionFiles(undefined, true);
+      try {
+        await persistAllSectionFiles(undefined, true);
+      } catch (mirrorErr) {
+        console.warn('Secondary mirror refresh failed after committed safety rollback:', mirrorErr);
+      }
       if (typeof window !== 'undefined') {
         window.dispatchEvent(
           new CustomEvent('al-edara-db-synced', {
@@ -3518,16 +3869,49 @@ export async function rollbackToSafetyBackup(): Promise<boolean> {
     if (!safetyBinary) return false;
 
     const SQL = await getSqlEngine();
+    if (!isValidSqliteMagicHeader(safetyBinary)) {
+      throw new Error('نسخة الأمان السابقة تالفة (ترويسة SQLite غير صالحة)؛ تم الإبقاء على قاعدة البيانات الحالية.');
+    }
 
     const db = new SQL.Database(safetyBinary);
-    await runMigrationsOnDatabase(db);
-    if (sqlDatabase) sqlDatabase.close();
+    try {
+      const integ = db.exec('PRAGMA integrity_check;');
+      if (!integ.length || String(integ[0].values[0][0] ?? '').toLowerCase() !== 'ok') {
+        throw new Error('نسخة الأمان السابقة تالفة وفشلت فحص integrity_check؛ لم تُستبدل البيانات الحالية.');
+      }
+      const { directExecutor: rbExec, runInTx: rbTx } = createLocalSqlJsExecutor(db);
+      await validateOpenDatabaseSchema(rbExec, 'نسخة الأمان السابقة');
+      await applyStructuredMigrations(rbTx, rbExec);
+      await assertForeignKeyIntegrity(rbExec, 'نسخة الأمان السابقة');
+    } catch (verifyErr) {
+      try {
+        db.close();
+      } catch {
+        // ignore close error
+      }
+      throw verifyErr;
+    }
+
+    const prevDbRef = sqlDatabase;
     sqlDatabase = db;
+    try {
+      await enqueuePersist(db.export(), { awaitAllMirrors: true });
+      if (prevDbRef) {
+        prevDbRef.close();
+      }
+    } catch (persistErr) {
+      try {
+        db.close();
+      } catch {
+        // ignore close error
+      }
+      sqlDatabase = prevDbRef;
+      throw persistErr;
+    }
     lastOpfsSectionSignatures.clear();
     lastAppFolderSectionSignatures.clear();
     lastServerSectionSignatures.clear();
     lastNativeSectionSignatures.clear();
-    await enqueuePersist(db.export(), { awaitAllMirrors: true });
     if (typeof window !== 'undefined') {
       window.dispatchEvent(
         new CustomEvent('al-edara-db-synced', {
@@ -3552,30 +3936,76 @@ export async function getDatabaseIntegrityStatus(): Promise<{
   paymentCount: number;
   attendanceCount: number;
   examCount: number;
+  foreignKeysEnabled: boolean;
+  foreignKeyViolations: number;
+  journalMode: string;
+  schemaVersion: number;
+  expectedSchemaVersion: number;
+  missingTables: string[];
 }> {
+  const requiredTables = [
+    ...ALL_BACKUP_TABLES,
+    'schema_migrations',
+    'app_storage_preferences',
+    'backup_schedule_settings',
+  ];
+
   if (isCapacitorNativeApp()) {
     await getDatabase();
     const nativeAdapter = getNativeSqliteAdapter();
-    const [integrityRows, sizeBytes, studentsRow, centersRow, groupsRow, paymentsRow, attendanceRow, examsRow] =
-      await Promise.all([
-        dbQuery<Record<string, any>>('PRAGMA integrity_check;'),
-        nativeAdapter.getNativeDatabaseByteSize(),
-        dbQueryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM students'),
-        dbQueryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM educational_centers'),
-        dbQueryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM educational_groups'),
-        dbQueryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM payments'),
-        dbQueryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM attendance_records'),
-        dbQueryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM exams'),
-      ]);
+    const [
+      integrityRows,
+      fkResRows,
+      fkCheckRows,
+      journalRows,
+      tablesRows,
+      schemaVerRow,
+      sizeBytes,
+      studentsRow,
+      centersRow,
+      groupsRow,
+      paymentsRow,
+      attendanceRow,
+      examsRow,
+    ] = await Promise.all([
+      dbQuery<Record<string, any>>('PRAGMA integrity_check;'),
+      dbQuery<Record<string, any>>('PRAGMA foreign_keys;'),
+      dbQuery<Record<string, any>>('PRAGMA foreign_key_check;'),
+      dbQuery<Record<string, any>>('PRAGMA journal_mode;'),
+      dbQuery<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+      ),
+      dbQueryOne<{ max_ver: number }>('SELECT MAX(version) AS max_ver FROM schema_migrations').catch(
+        () => null
+      ),
+      nativeAdapter.getNativeDatabaseByteSize(),
+      dbQueryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM students'),
+      dbQueryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM educational_centers'),
+      dbQueryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM educational_groups'),
+      dbQueryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM payments'),
+      dbQueryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM attendance_records'),
+      dbQueryOne<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM exams'),
+    ]);
 
     const rawIntegrity = integrityRows[0] ? String(Object.values(integrityRows[0])[0] ?? '') : '';
-    const isOk = rawIntegrity.toLowerCase() === 'ok';
+    const integrityOk = rawIntegrity.toLowerCase() === 'ok';
+    const foreignKeysEnabled =
+      fkResRows[0] ? Number(Object.values(fkResRows[0])[0] ?? 0) === 1 : false;
+    const foreignKeyViolations = fkCheckRows.length;
+    const journalMode = journalRows[0]
+      ? String(Object.values(journalRows[0])[0] ?? '').toLowerCase()
+      : 'unknown';
+    const existingSet = new Set(tablesRows.map((r) => String(r.name)));
+    const missingTables = requiredTables.filter((t) => !existingSet.has(t));
+    const schemaVersion = Number(schemaVerRow?.max_ver ?? 0) || 0;
+    const isOk =
+      integrityOk && foreignKeysEnabled && foreignKeyViolations === 0 && missingTables.length === 0;
 
     return {
       ok: isOk,
       statusText: isOk
-        ? 'قاعدة بيانات SQLite الأصلية سليمة 100% ومفعّلة بوضع WAL'
-        : `تحذير: تم رصد مشكلة سلامة (${rawIntegrity || 'غير معروفة'})`,
+        ? `قاعدة بيانات SQLite الأصلية سليمة 100% (وضع ${journalMode.toUpperCase()}، المخطط v${schemaVersion})`
+        : `تحذير: فحص السلامة أظهر ملاحظات (سلامة: ${rawIntegrity || 'خطأ'}، مخالفات علاقات: ${foreignKeyViolations}، جداول ناقصة: ${missingTables.length})`,
       sizeBytes,
       studentCount: Number(studentsRow?.cnt ?? 0) || 0,
       centerCount: Number(centersRow?.cnt ?? 0) || 0,
@@ -3583,6 +4013,12 @@ export async function getDatabaseIntegrityStatus(): Promise<{
       paymentCount: Number(paymentsRow?.cnt ?? 0) || 0,
       attendanceCount: Number(attendanceRow?.cnt ?? 0) || 0,
       examCount: Number(examsRow?.cnt ?? 0) || 0,
+      foreignKeysEnabled,
+      foreignKeyViolations,
+      journalMode,
+      schemaVersion,
+      expectedSchemaVersion: CURRENT_SCHEMA_VERSION,
+      missingTables,
     };
   }
 
@@ -3591,7 +4027,28 @@ export async function getDatabaseIntegrityStatus(): Promise<{
     throw new Error('قاعدة بيانات الويب غير مهيأة.');
   }
   const integrity = db.exec('PRAGMA integrity_check;');
-  const isOk = integrity.length > 0 && integrity[0].values[0][0] === 'ok';
+  const integrityOk = integrity.length > 0 && integrity[0].values[0][0] === 'ok';
+  const fkRes = db.exec('PRAGMA foreign_keys;');
+  const foreignKeysEnabled = fkRes.length > 0 && Number(fkRes[0].values[0][0]) === 1;
+  const fkCheck = db.exec('PRAGMA foreign_key_check;');
+  const foreignKeyViolations = fkCheck.length > 0 ? fkCheck[0].values.length : 0;
+  const jmRes = db.exec('PRAGMA journal_mode;');
+  const journalMode = jmRes.length > 0 ? String(jmRes[0].values[0][0] ?? '').toLowerCase() : 'memory';
+  const tablesRes = db.exec(
+    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+  );
+  const existingSet = new Set(
+    tablesRes.length > 0 ? tablesRes[0].values.map((v) => String(v[0])) : []
+  );
+  const missingTables = requiredTables.filter((t) => !existingSet.has(t));
+  let schemaVersion = 0;
+  if (existingSet.has('schema_migrations')) {
+    const sv = db.exec('SELECT MAX(version) FROM schema_migrations;');
+    schemaVersion = sv.length > 0 ? Number(sv[0].values[0][0] ?? 0) || 0 : 0;
+  }
+
+  const isOk =
+    integrityOk && foreignKeysEnabled && foreignKeyViolations === 0 && missingTables.length === 0;
 
   const exportBytes = db.export();
 
@@ -3606,7 +4063,9 @@ export async function getDatabaseIntegrityStatus(): Promise<{
 
   return {
     ok: isOk,
-    statusText: isOk ? 'قاعدة البيانات سليمة 100% ومحفوظة بشكل دائم' : 'تحذير: تم رصد مشكلة سلامة',
+    statusText: isOk
+      ? `قاعدة البيانات سليمة 100% ومحفوظة بشكل دائم (المخطط v${schemaVersion})`
+      : `تحذير: تم رصد ملاحظة في السلامة (مخالفات علاقات: ${foreignKeyViolations}، جداول ناقصة: ${missingTables.length})`,
     sizeBytes: exportBytes.length,
     studentCount: getCount('students'),
     centerCount: getCount('educational_centers'),
@@ -3614,6 +4073,12 @@ export async function getDatabaseIntegrityStatus(): Promise<{
     paymentCount: getCount('payments'),
     attendanceCount: getCount('attendance_records'),
     examCount: getCount('exams'),
+    foreignKeysEnabled,
+    foreignKeyViolations,
+    journalMode,
+    schemaVersion,
+    expectedSchemaVersion: CURRENT_SCHEMA_VERSION,
+    missingTables,
   };
 }
 

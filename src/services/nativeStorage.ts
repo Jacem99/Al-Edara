@@ -9,7 +9,11 @@ const NATIVE_DB_BAK_FILE = `${NATIVE_DB_DIR}/al_edara_main.bak.db`;
 const NATIVE_DB_PRERESTORE_FILE = `${NATIVE_DB_DIR}/al_edara_pre_restore.bak.db`;
 const NATIVE_DB_META_FILE = `${NATIVE_DB_DIR}/al_edara_meta.json`;
 const NATIVE_SECTIONS_DIR = `${NATIVE_DB_DIR}/بيانات_الأقسام`;
-const NATIVE_EXPORTS_SUBDIR = 'Al-Edara (الإدارة)/التقارير_والملفات';
+export const NATIVE_SHARED_FOLDER_NAME = 'الإدارة';
+const NATIVE_EXPORTS_SUBDIR = NATIVE_SHARED_FOLDER_NAME;
+const NATIVE_LEGACY_EXPORTS_SUBDIR = 'Al-Edara (الإدارة)/التقارير_والملفات';
+const NATIVE_BACKUP_PREV_SUFFIX = '.prev.db';
+const NATIVE_ACCESS_PROBE_FILE = '.aledara_probe';
 
 export function isCapacitorNativeApp(): boolean {
   try {
@@ -262,13 +266,26 @@ export async function saveNativePreRestoreSafetyBackup(data: Uint8Array): Promis
   if (!isCapacitorNativeApp() || !isValidSqliteHeader(data)) return false;
   try {
     await ensureNativeDir(NATIVE_DB_DIR, Directory.Data);
+    const expectedChecksum = computeBytesChecksum(data);
     await Filesystem.writeFile({
       path: NATIVE_DB_PRERESTORE_FILE,
       data: uint8ArrayToBase64(data),
       directory: Directory.Data,
       recursive: true,
     });
-    return true;
+    const readBack = await Filesystem.readFile({
+      path: NATIVE_DB_PRERESTORE_FILE,
+      directory: Directory.Data,
+    });
+    if (typeof readBack.data !== 'string' || !readBack.data) {
+      return false;
+    }
+    const verified = base64ToUint8Array(readBack.data);
+    return (
+      verified.length === data.length &&
+      isValidSqliteHeader(verified) &&
+      computeBytesChecksum(verified) === expectedChecksum
+    );
   } catch {
     return false;
   }
@@ -391,17 +408,380 @@ export async function getNativeStorageStatusInfo(): Promise<{
   };
 }
 
+export interface SharedFolderInitResult {
+  available: boolean;
+  isExternal: boolean;
+  folderName: string;
+  pathLabel: string;
+  uri: string | null;
+  reason: string | null;
+}
+
+export interface DiscoveredExternalBackup {
+  fileName: string;
+  relativePath: string;
+  folderLabel: string;
+  sizeBytes: number;
+  mtime: number;
+  bytes: Uint8Array;
+}
+
+export interface ExternalBackupDiscoveryResult {
+  accessible: boolean;
+  candidates: DiscoveredExternalBackup[];
+  note: string | null;
+}
+
+/**
+ * Attempts to automatically create and verify write access to the shared external
+ * "Documents/الإدارة" folder on Android without requesting broad storage permissions.
+ * Never claims availability if the OS denies creating or writing inside it.
+ */
+export async function ensureNativeSharedBackupFolder(): Promise<SharedFolderInitResult> {
+  if (!isCapacitorNativeApp()) {
+    return {
+      available: false,
+      isExternal: false,
+      folderName: NATIVE_SHARED_FOLDER_NAME,
+      pathLabel: 'التخزين المحلي للمتصفح',
+      uri: null,
+      reason: 'هذه الوظيفة خاصة بتطبيق Android.',
+    };
+  }
+
+  try {
+    await Filesystem.mkdir({
+      path: NATIVE_SHARED_FOLDER_NAME,
+      directory: Directory.Documents,
+      recursive: true,
+    });
+  } catch {
+    // Directory may already exist; verify below via probe write
+  }
+
+  const probePath = `${NATIVE_SHARED_FOLDER_NAME}/${NATIVE_ACCESS_PROBE_FILE}`;
+  try {
+    await Filesystem.writeFile({
+      path: probePath,
+      data: 'ok',
+      directory: Directory.Documents,
+      encoding: Encoding.UTF8,
+      recursive: true,
+    });
+    const stat = await Filesystem.stat({
+      path: NATIVE_SHARED_FOLDER_NAME,
+      directory: Directory.Documents,
+    });
+    await safeDeleteFile(probePath, Directory.Documents);
+
+    return {
+      available: true,
+      isExternal: true,
+      folderName: NATIVE_SHARED_FOLDER_NAME,
+      pathLabel: `Documents/${NATIVE_SHARED_FOLDER_NAME}`,
+      uri: stat.uri || null,
+      reason: null,
+    };
+  } catch (err: any) {
+    await safeDeleteFile(probePath, Directory.Documents);
+    return {
+      available: false,
+      isExternal: false,
+      folderName: NATIVE_SHARED_FOLDER_NAME,
+      pathLabel: 'غير متاح حالياً (التخزين الداخلي فقط)',
+      uri: null,
+      reason:
+        err?.message ||
+        'لم يسمح نظام Android بالكتابة التلقائية داخل مجلد Documents/الإدارة حالياً.',
+    };
+  }
+}
+
+/**
+ * Writes a full SQLite backup file safely to shared "Documents/الإدارة" using a
+ * temp-write -> read-back checksum verification -> preserve previous valid backup -> rename flow.
+ * Never overwrites the last good backup with a corrupt or partial file.
+ */
+export async function saveBackupToSharedFolderNatively(
+  bytes: Uint8Array,
+  filename: string,
+  options?: { shareAfterSave?: boolean }
+): Promise<{
+  savedExternally: boolean;
+  savedInternally: boolean;
+  uri?: string;
+  path: string;
+  folderLabel: string;
+  error?: string;
+}> {
+  if (!isValidSqliteHeader(bytes)) {
+    throw new Error('ملف النسخة الاحتياطية غير صالح (ترويسة SQLite format 3 غير موجودة).');
+  }
+
+  const safeName = (filename || 'Al-Edara-Full-Backup.db').replace(/[\\/:*?"<>|]/g, '_').trim();
+  const b64 = uint8ArrayToBase64(bytes);
+  const expectedChecksum = computeBytesChecksum(bytes);
+
+  const writeVerifiedToDirectory = async (
+    dir: Directory,
+    folderPath: string
+  ): Promise<{ uri?: string; fullPath: string }> => {
+    const targetPath = `${folderPath}/${safeName}`;
+    const tempPath = `${folderPath}/${safeName}.tmp`;
+    const prevBase = safeName.replace(/\.(db|sqlite)$/i, '');
+    const prevPath = `${folderPath}/${prevBase}${NATIVE_BACKUP_PREV_SUFFIX}`;
+
+    await ensureNativeDir(folderPath, dir);
+    await safeDeleteFile(tempPath, dir);
+
+    await Filesystem.writeFile({
+      path: tempPath,
+      data: b64,
+      directory: dir,
+      recursive: true,
+    });
+
+    // Verify temp file bytes before touching previous good backup
+    const verifyRes = await Filesystem.readFile({ path: tempPath, directory: dir });
+    if (typeof verifyRes.data !== 'string' || verifyRes.data.length === 0) {
+      await safeDeleteFile(tempPath, dir);
+      throw new Error('تعذر إعادة قراءة النسخة الاحتياطية المؤقتة للتحقق منها.');
+    }
+    const verifyBytes = base64ToUint8Array(verifyRes.data);
+    if (
+      verifyBytes.length !== bytes.length ||
+      !isValidSqliteHeader(verifyBytes) ||
+      computeBytesChecksum(verifyBytes) !== expectedChecksum
+    ) {
+      await safeDeleteFile(tempPath, dir);
+      throw new Error('فشل التحقق من سلامة وبصمة ملف النسخة الاحتياطية قبل الاستبدال.');
+    }
+
+    // Transient swap guard: preserve previous valid backup during rename only,
+    // restore it automatically on failure, and remove it once the new file is verified
+    // so only ONE rotating backup file remains at rest.
+    let hasPrevGuard = false;
+    try {
+      const existing = await Filesystem.readFile({ path: targetPath, directory: dir });
+      if (typeof existing.data === 'string' && existing.data.length > 0) {
+        const existingBytes = base64ToUint8Array(existing.data);
+        if (isValidSqliteHeader(existingBytes)) {
+          await safeDeleteFile(prevPath, dir);
+          await Filesystem.writeFile({
+            path: prevPath,
+            data: existing.data,
+            directory: dir,
+            recursive: true,
+          });
+          hasPrevGuard = true;
+        }
+      }
+    } catch {
+      // No previous backup exists yet
+    }
+
+    try {
+      await safeDeleteFile(targetPath, dir);
+      await Filesystem.rename({
+        from: tempPath,
+        to: targetPath,
+        directory: dir,
+        toDirectory: dir,
+      });
+
+      const stat = await Filesystem.stat({ path: targetPath, directory: dir });
+      if (Number(stat.size || 0) !== bytes.length) {
+        throw new Error('حجم ملف النسخة الاحتياطية النهائي لا يطابق الحجم المتوقع.');
+      }
+
+      if (hasPrevGuard) {
+        await safeDeleteFile(prevPath, dir);
+      }
+
+      return { uri: stat.uri, fullPath: targetPath };
+    } catch (swapErr) {
+      await safeDeleteFile(tempPath, dir);
+      if (hasPrevGuard) {
+        try {
+          await safeDeleteFile(targetPath, dir);
+          await Filesystem.rename({
+            from: prevPath,
+            to: targetPath,
+            directory: dir,
+            toDirectory: dir,
+          });
+        } catch {
+          // Leave prevPath in place as recovery fallback if rollback rename fails
+        }
+      }
+      throw swapErr;
+    }
+  };
+
+  let savedExternally = false;
+  let savedInternally = false;
+  let uri: string | undefined;
+  let resultPath = `${NATIVE_SHARED_FOLDER_NAME}/${safeName}`;
+  let folderLabel = `Documents/${NATIVE_SHARED_FOLDER_NAME}`;
+  let externalError: string | undefined;
+
+  try {
+    const extRes = await writeVerifiedToDirectory(Directory.Documents, NATIVE_SHARED_FOLDER_NAME);
+    savedExternally = true;
+    uri = extRes.uri;
+    resultPath = extRes.fullPath;
+  } catch (err: any) {
+    externalError =
+      err?.message ||
+      'تعذر الحفظ في المجلد الخارجي Documents/الإدارة بسبب قيود صلاحيات Android.';
+    try {
+      const intRes = await writeVerifiedToDirectory(Directory.Data, `${NATIVE_DB_DIR}/exports`);
+      savedInternally = true;
+      uri = intRes.uri;
+      resultPath = intRes.fullPath;
+      folderLabel = 'المساحة الداخلية للتطبيق (النسخ الخارجي غير متاح حالياً)';
+    } catch (intErr: any) {
+      throw new Error(
+        `فشل حفظ النسخة الاحتياطية خارجياً وداخلياً: ${intErr?.message || externalError}`
+      );
+    }
+  }
+
+  if (options?.shareAfterSave !== false) {
+    try {
+      const cachePath = `exports/${safeName}`;
+      await ensureNativeDir('exports', Directory.Cache);
+      const cacheRes = await Filesystem.writeFile({
+        path: cachePath,
+        data: b64,
+        directory: Directory.Cache,
+        recursive: true,
+      });
+      const canShare = await Share.canShare();
+      if (canShare.value && cacheRes.uri) {
+        await Share.share({
+          title: safeName,
+          files: [cacheRes.uri],
+          dialogTitle: `مشاركة أو حفظ ${safeName}`,
+        });
+      }
+    } catch (shareErr) {
+      console.warn('Native share sheet skipped/cancelled:', shareErr);
+    }
+  }
+
+  return {
+    savedExternally,
+    savedInternally,
+    uri,
+    path: resultPath,
+    folderLabel,
+    error: externalError,
+  };
+}
+
+/**
+ * Read-only scan of shared "Documents/الإدارة" and legacy "Documents/Al-Edara (الإدارة)/التقارير_والملفات"
+ * to discover existing SQLite backup files after a reinstall.
+ * Never deletes or modifies discovered files.
+ */
+export async function discoverExternalBackupsNatively(): Promise<ExternalBackupDiscoveryResult> {
+  if (!isCapacitorNativeApp()) {
+    return { accessible: false, candidates: [], note: null };
+  }
+
+  const dirsToScan = [
+    { path: NATIVE_SHARED_FOLDER_NAME, label: `Documents/${NATIVE_SHARED_FOLDER_NAME}` },
+    {
+      path: NATIVE_LEGACY_EXPORTS_SUBDIR,
+      label: `Documents/${NATIVE_LEGACY_EXPORTS_SUBDIR}`,
+    },
+  ];
+
+  let anyAccessible = false;
+  const candidates: DiscoveredExternalBackup[] = [];
+
+  for (const dirInfo of dirsToScan) {
+    try {
+      const res = await Filesystem.readdir({
+        path: dirInfo.path,
+        directory: Directory.Documents,
+      });
+      anyAccessible = true;
+
+      for (const entry of res.files || []) {
+        const name = typeof entry === 'string' ? entry : entry.name;
+        if (!name) continue;
+        const lower = name.toLowerCase();
+        if (
+          (!lower.endsWith('.db') && !lower.endsWith('.sqlite')) ||
+          lower.endsWith('.tmp') ||
+          name === NATIVE_ACCESS_PROBE_FILE
+        ) {
+          continue;
+        }
+        const fullRelPath = `${dirInfo.path}/${name}`;
+        try {
+          const fileRes = await Filesystem.readFile({
+            path: fullRelPath,
+            directory: Directory.Documents,
+          });
+          if (typeof fileRes.data !== 'string' || fileRes.data.length === 0) continue;
+          const bytes = base64ToUint8Array(fileRes.data);
+          if (!isValidSqliteHeader(bytes)) continue;
+          let mtime = 0;
+          try {
+            const st = await Filesystem.stat({
+              path: fullRelPath,
+              directory: Directory.Documents,
+            });
+            mtime = Number(st.mtime || 0);
+          } catch {
+            mtime = 0;
+          }
+          candidates.push({
+            fileName: name,
+            relativePath: fullRelPath,
+            folderLabel: dirInfo.label,
+            sizeBytes: bytes.length,
+            mtime,
+            bytes,
+          });
+        } catch {
+          // Scoped Storage may deny reading a file created by a prior uninstalled app UID
+        }
+      }
+    } catch {
+      // Directory missing or unreadable
+    }
+  }
+
+  candidates.sort((a, b) => b.mtime - a.mtime);
+
+  return {
+    accessible: anyAccessible,
+    candidates,
+    note: anyAccessible
+      ? candidates.length === 0
+        ? 'لم يتم العثور على نسخ احتياطية قابلة للقراءة تلقائياً داخل مجلد Documents/الإدارة.'
+        : null
+      : 'قد يمنع نظام Android (Scoped Storage) قراءة الملفات القديمة تلقائياً بعد إعادة التثبيت؛ يمكنك اختيار الملف يدوياً من مدير الملفات.',
+  };
+}
+
 export async function saveExportedBlobNatively(
   blob: Blob,
   filename: string,
   options?: { shareAfterSave?: boolean }
-): Promise<{ saved: boolean; uri?: string; path: string }> {
+): Promise<{ saved: boolean; isExternal: boolean; uri?: string; path: string; folderLabel: string }> {
   const safeName = (filename || 'export').replace(/[\\/:*?"<>|]/g, '_').trim() || 'export';
   const arrayBuf = await blob.arrayBuffer();
   const b64 = uint8ArrayToBase64(new Uint8Array(arrayBuf));
 
   let savedUri: string | undefined;
   let targetPath = `${NATIVE_EXPORTS_SUBDIR}/${safeName}`;
+  let isExternal = false;
+  let folderLabel = `Documents/${NATIVE_SHARED_FOLDER_NAME}`;
 
   try {
     await ensureNativeDir(NATIVE_EXPORTS_SUBDIR, Directory.Documents);
@@ -412,6 +792,7 @@ export async function saveExportedBlobNatively(
       recursive: true,
     });
     savedUri = res.uri;
+    isExternal = true;
   } catch {
     targetPath = `${NATIVE_DB_DIR}/exports/${safeName}`;
     await ensureNativeDir(`${NATIVE_DB_DIR}/exports`, Directory.Data);
@@ -422,6 +803,8 @@ export async function saveExportedBlobNatively(
       recursive: true,
     });
     savedUri = res.uri;
+    isExternal = false;
+    folderLabel = 'المساحة الداخلية للتطبيق (التخزين الخارجي غير متاح)';
   }
 
   if (options?.shareAfterSave !== false) {
@@ -449,8 +832,10 @@ export async function saveExportedBlobNatively(
 
   return {
     saved: true,
+    isExternal,
     uri: savedUri,
     path: targetPath,
+    folderLabel,
   };
 }
 
@@ -667,6 +1052,37 @@ export async function readNativeDataFileBytes(relativePath: string): Promise<Uin
 export async function deleteNativeDataFile(relativePath: string): Promise<void> {
   if (!isCapacitorNativeApp()) return;
   await safeDeleteFile(relativePath, Directory.Data);
+}
+
+/**
+ * Stages a verified SQLite snapshot binary into app-private `files/al_edara_db/`
+ * so native Android SAF plugin (`BackupSchedulerPlugin.writeStagedBackupToSafFolder`)
+ * can stream it safely without passing large base64 payloads across the bridge.
+ */
+export async function stageBinaryForSafPlugin(
+  bytes: Uint8Array,
+  fileName: string = '_saf_backup_stage.db'
+): Promise<{ relativePath: string; checksum: string }> {
+  if (!isCapacitorNativeApp()) {
+    throw new Error('تجهيز ملف النسخة الاحتياطية المؤقت متاح فقط على نظام Android.');
+  }
+  if (!isValidSqliteHeader(bytes)) {
+    throw new Error('البيانات المجهزة ليست ملف قاعدة بيانات SQLite صالح.');
+  }
+  const safeName = fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const relativePath = `${NATIVE_DB_DIR}/${safeName}`;
+  await ensureNativeDir(NATIVE_DB_DIR, Directory.Data);
+  await safeDeleteFile(relativePath, Directory.Data);
+  await Filesystem.writeFile({
+    path: relativePath,
+    data: uint8ArrayToBase64(bytes),
+    directory: Directory.Data,
+    recursive: true,
+  });
+  return {
+    relativePath,
+    checksum: computeBytesChecksum(bytes),
+  };
 }
 
 export function getNativeSectionsDirLabel(): string {

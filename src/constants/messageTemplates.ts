@@ -22,9 +22,12 @@ export type MessageTemplateKey =
   | 'whatsapp_center_direct_template'
   | 'whatsapp_staff_chat_template';
 
+export const LEGACY_DEFAULT_ATTENDANCE_TEMPLATE =
+  'السلام عليكم ولي أمر الطالب/ة: {STUDENT_NAME}\nنحيطكم علماً بأن الطالب قد حضر حصة مادة {SUBJECT_NAME} اليوم {DATE} في تمام الساعة {ATTENDANCE_TIME}.\nحالة الواجب: {HOMEWORK_STATUS}\nملاحظات المدرس: {TEACHER_NOTES}\nمع تحيات: {TEACHER_NAME}';
+
 export const DEFAULT_MESSAGE_TEMPLATES: Record<MessageTemplateKey, string> = {
   whatsapp_attendance_template:
-    'السلام عليكم ولي أمر الطالب/ة: {STUDENT_NAME}\nنحيطكم علماً بأن الطالب قد حضر حصة مادة {SUBJECT_NAME} اليوم {DATE} في تمام الساعة {ATTENDANCE_TIME}.\nحالة الواجب: {HOMEWORK_STATUS}\nملاحظات المدرس: {TEACHER_NOTES}\nمع تحيات: {TEACHER_NAME}',
+    'السلام عليكم ولي أمر الطالب/ة: {STUDENT_NAME}\nنحيطكم علماً بأن الطالب قد حضر حصة مادة {SUBJECT_NAME} اليوم {DATE} في تمام الساعة {ATTENDANCE_TIME}.\n{ATTENDANCE_DETAILS}\nمع تحيات: {TEACHER_NAME}',
   whatsapp_absence_template:
     'السلام عليكم ولي أمر الطالب/ة: {STUDENT_NAME}\nنحيطكم علماً بغياب الطالب/ة اليوم {DATE} عن حصة {GROUP_NAME} بـ {CENTER_NAME}.\nيرجى التواصل لتعويض الحصة ومتابعة الدروس.\nمع تحيات: {TEACHER_NAME}',
   whatsapp_excellence_template:
@@ -87,6 +90,7 @@ export const MESSAGE_TEMPLATE_DEFINITIONS: MessageTemplateMeta[] = [
       '{SUBJECT_NAME}',
       '{DATE}',
       '{ATTENDANCE_TIME}',
+      '{ATTENDANCE_DETAILS}',
       '{HOMEWORK_STATUS}',
       '{TEACHER_NOTES}',
       '{TEACHER_NAME}',
@@ -401,11 +405,31 @@ export const MESSAGE_TEMPLATE_DEFINITIONS: MessageTemplateMeta[] = [
   },
 ];
 
+export function normalizeAttendanceTemplate(template?: string | null): string {
+  if (!template || !template.trim()) {
+    return DEFAULT_MESSAGE_TEMPLATES.whatsapp_attendance_template;
+  }
+  const normalized = template.replace(/\r\n/g, '\n').trim();
+  if (normalized === LEGACY_DEFAULT_ATTENDANCE_TEMPLATE) {
+    return DEFAULT_MESSAGE_TEMPLATES.whatsapp_attendance_template;
+  }
+  // If user kept the standard two-line homework/notes block inside an edited template,
+  // upgrade just that block to the structured bullet format without touching custom wording.
+  const upgraded = normalized.replace(
+    /حالة الواجب:\s*\{HOMEWORK_STATUS\}\s*\n\s*ملاحظات المدرس:\s*\{TEACHER_NOTES\}/g,
+    '{ATTENDANCE_DETAILS}'
+  );
+  return upgraded;
+}
+
 export function getTemplateOrDefault(
   teacher: Partial<TeacherSettings> | null | undefined,
   key: MessageTemplateKey
 ): string {
   const raw = teacher?.[key];
+  if (key === 'whatsapp_attendance_template') {
+    return normalizeAttendanceTemplate(raw);
+  }
   if (typeof raw === 'string' && raw.trim() !== '') {
     return raw;
   }

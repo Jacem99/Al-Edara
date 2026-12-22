@@ -54,6 +54,9 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
       const [g, c] = await Promise.all([getGroups(), getCenters()]);
       setGroups(g);
       setCenters(c);
+      if (c.length === 1) {
+        setSelectedCenterId(String(c[0].id));
+      }
       setSelectedDay(todayArabic);
     })();
   }, [todayArabic]);

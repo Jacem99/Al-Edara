@@ -32,7 +32,7 @@ import {
   type LegacyNativeDiscoveryResult,
   type NativeMigrationMarker,
 } from '../services/nativeStorage';
-import { applyStructuredMigrations } from './migrations';
+import { applyStructuredMigrations, CURRENT_SCHEMA_VERSION } from './migrations';
 import {
   VERIFIED_COUNT_TABLES_LIST,
   type RestoreLegacyHrPolicy,
@@ -47,6 +47,11 @@ import {
   mergePreservedHrSnapshotInTx,
   type HrTablesSnapshot,
 } from './backupHelpers';
+import {
+  validateOpenDatabaseSchema,
+  verifyBackupChecksum,
+  type BackupChecksumStatus,
+} from './backupSchemaValidator';
 import type {
   AdapterWriteOptions,
   DatabaseAdapter,
@@ -623,6 +628,25 @@ export class NativeSqliteAdapter implements DatabaseAdapter {
 
       let conn: ISQLiteDBConnection | null = null;
       try {
+        // Recover any interrupted restore swap BEFORE touching or opening the live database.
+        // Fail closed on ANY recovery failure or thrown error — NEVER use fragile text matching.
+        const {
+          recoverInterruptedNativeRestore,
+          cleanupNativeOrphanStagingFiles,
+        } = await import('../services/backupSchedulerService');
+        const recovery = await recoverInterruptedNativeRestore();
+        if (recovery.recoveryNeeded && !recovery.recovered) {
+          this.opened = false;
+          this.db = null;
+          const recoveryErr = new Error(
+            recovery.error ||
+              'فشل التحقق من حالة استعادة سابقة أو استرداد قاعدة البيانات؛ تم إيقاف الفتح حمايةً للبيانات.'
+          ) as Error & { code?: string };
+          recoveryErr.code = recovery.errorCode || recovery.actionTaken || 'RECOVERY_FAILED';
+          throw recoveryErr;
+        }
+        // Best-effort cleanup of orphan staging artifacts ONLY after recovery succeeded cleanly.
+        await cleanupNativeOrphanStagingFiles();
         const migrationReport = await this.ensureLegacyDataMigratedIfNeeded();
         conn = await this.openOrRetrieveNamedConnection(this.dbName);
         await this.configureAndVerifyPragmas(conn);
@@ -781,11 +805,38 @@ export class NativeSqliteAdapter implements DatabaseAdapter {
     return 0;
   }
 
+  private async checkpointConnectionStrict(
+    conn: ISQLiteDBConnection,
+    contextLabel: string,
+    maxAttempts: number = 3
+  ): Promise<WalCheckpointResult> {
+    let lastResult: WalCheckpointResult = { busy: 1, log: 0, checkpointed: 0 };
+    for (let attempt = 1; attempt <= Math.max(1, maxAttempts); attempt++) {
+      const res = await conn.query('PRAGMA wal_checkpoint(TRUNCATE);', []);
+      const row = Array.isArray(res?.values) && res.values.length > 0 ? res.values[0] : {};
+      const vals = Object.values(row || {});
+      lastResult = {
+        busy: Number((row as any)?.busy ?? vals[0] ?? 0) || 0,
+        log: Number((row as any)?.log ?? vals[1] ?? 0) || 0,
+        checkpointed: Number((row as any)?.checkpointed ?? vals[2] ?? 0) || 0,
+      };
+      if (lastResult.busy === 0) {
+        return lastResult;
+      }
+      if (attempt < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, 200 * attempt));
+      }
+    }
+    throw new Error(
+      `تعذر تفريغ معاملات WAL بالكامل قبل ${contextLabel} (busy=${lastResult.busy})؛ تم إيقاف العملية لحماية البيانات المؤكدة.`
+    );
+  }
+
   private async exportSnapshotFromConnection(
     conn: ISQLiteDBConnection,
     snapshotFileName: string
   ): Promise<Uint8Array> {
-    await conn.query('PRAGMA wal_checkpoint(TRUNCATE);', []);
+    await this.checkpointConnectionStrict(conn, 'تصدير نسخة الأمان/اللقطة', 3);
     if (!this.bridge.prepareSnapshotTarget || !this.bridge.readDataFileBytes) {
       throw new Error('تجهيز لقطة قاعدة البيانات الأصلية غير متاح في بيئة التشغيل الحالية.');
     }
@@ -899,12 +950,95 @@ export class NativeSqliteAdapter implements DatabaseAdapter {
     return captureHrTablesSnapshot(directExecutor);
   }
 
+  /**
+   * Read-only verification of an exported/candidate SQLite backup file inside an
+   * isolated staging database (checks header, integrity_check, foreign_key_check,
+   * schema_migrations version, and all table counts) without touching the active DB.
+   */
+  async verifyBackupBytesInStaging(
+    candidateBytes: Uint8Array,
+    requiredTables: readonly string[],
+    expectedChecksum?: string | null
+  ): Promise<{
+    schemaVersion: number;
+    tableCounts: Record<string, number>;
+    totalRecords: number;
+    verifiedTablesCount: number;
+    isLegacyPreV3: boolean;
+    checksum: string;
+    checksumStatus: BackupChecksumStatus;
+    warnings: string[];
+  }> {
+    if (!isValidSqliteHeaderBytes(candidateBytes)) {
+      throw new Error('الملف المحدد ليس ملف قاعدة بيانات SQLite صالح (ترويسة غير صحيحة).');
+    }
+    const checksumRes = verifyBackupChecksum(candidateBytes, expectedChecksum);
+
+    let verifyConn: ISQLiteDBConnection | null = null;
+    try {
+      await this.safeDeleteNamedDatabase(NATIVE_SQLITE_RESTORE_VERIFY_DB_NAME);
+      const staged = await this.bridge.stageLegacyBytes(
+        candidateBytes,
+        `${NATIVE_SQLITE_RESTORE_VERIFY_DB_NAME}.db`
+      );
+      await this.sqlite.addSQLiteSuffix(staged.pluginFolderPath, [staged.fileName]);
+
+      verifyConn = await this.openOrRetrieveNamedConnection(NATIVE_SQLITE_RESTORE_VERIFY_DB_NAME);
+      await this.verifyIntegrityCheck(verifyConn, 'فحص ملف النسخة الاحتياطية');
+
+      const { directExecutor } = this.buildConnectionRunner(verifyConn);
+      const schemaReport = await validateOpenDatabaseSchema(
+        directExecutor,
+        'فحص ملف النسخة الاحتياطية'
+      );
+
+      await verifyConn.query('PRAGMA foreign_keys = ON;', []);
+      await assertForeignKeyIntegrity(directExecutor, 'فحص ملف النسخة الاحتياطية');
+
+      const tableCounts: Record<string, number> = {};
+      let totalRecords = 0;
+      let verifiedTablesCount = 0;
+      for (const tbl of requiredTables) {
+        if (!schemaReport.tableSet.has(tbl)) {
+          tableCounts[tbl] = 0;
+          continue;
+        }
+        verifiedTablesCount += 1;
+        const cr = await directExecutor.queryOne<{ cnt: number }>(
+          `SELECT COUNT(*) AS cnt FROM "${tbl}"`
+        );
+        const cnt = Number(cr?.cnt ?? 0) || 0;
+        tableCounts[tbl] = cnt;
+        totalRecords += cnt;
+      }
+
+      const warnings = [...schemaReport.warnings];
+      if (checksumRes.warning) warnings.push(checksumRes.warning);
+
+      return {
+        schemaVersion: schemaReport.schemaVersion,
+        tableCounts,
+        totalRecords,
+        verifiedTablesCount,
+        isLegacyPreV3: schemaReport.isLegacyPreV3,
+        checksum: checksumRes.checksum,
+        checksumStatus: checksumRes.checksumStatus,
+        warnings,
+      };
+    } finally {
+      await this.safeCloseNamedConnection(NATIVE_SQLITE_RESTORE_VERIFY_DB_NAME, verifyConn);
+      await this.safeDeleteNamedDatabase(NATIVE_SQLITE_RESTORE_VERIFY_DB_NAME);
+      await this.bridge.cleanupStaging();
+    }
+  }
+
   private async validateAndPrepareRestoreBytesInStaging(
     candidateBytes: Uint8Array,
     contextLabel: string,
     options?: {
       preservedHrSnapshot?: HrTablesSnapshot;
       legacyHrPolicy?: RestoreLegacyHrPolicy;
+      expectedChecksum?: string | null;
     }
   ): Promise<{
     validatedBytes: Uint8Array;
@@ -912,10 +1046,13 @@ export class NativeSqliteAdapter implements DatabaseAdapter {
     isLegacyPreV3Backup: boolean;
     preservedHrTables: boolean;
     preservedHrRecordCount: number;
+    checksum: string;
+    checksumStatus: BackupChecksumStatus;
   }> {
     if (!isValidSqliteHeaderBytes(candidateBytes)) {
       throw new Error('الملف المحدد للاستعادة ليس ملف قاعدة بيانات SQLite صالح.');
     }
+    const checksumRes = verifyBackupChecksum(candidateBytes, options?.expectedChecksum);
 
     let verifyConn: ISQLiteDBConnection | null = null;
     try {
@@ -928,26 +1065,10 @@ export class NativeSqliteAdapter implements DatabaseAdapter {
 
       verifyConn = await this.openOrRetrieveNamedConnection(NATIVE_SQLITE_RESTORE_VERIFY_DB_NAME);
       await this.verifyIntegrityCheck(verifyConn, contextLabel);
-      await this.verifySchemaAndReadCounts(verifyConn, contextLabel);
 
       const { directExecutor, runInTx } = this.buildConnectionRunner(verifyConn);
-
-      // Detect pre-v3 schema BEFORE applying Migration v3
-      const preTablesRows = await directExecutor.query<{ name: string }>(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
-      );
-      const preTablesSet = new Set(preTablesRows.map((r) => String(r.name)));
-      const appliedVersionsSet = new Set<number>();
-      if (preTablesSet.has('schema_migrations')) {
-        const versionRows = await directExecutor.query<{ version: number }>(
-          'SELECT version FROM schema_migrations;'
-        );
-        for (const vr of versionRows) {
-          const v = Number(vr.version);
-          if (Number.isFinite(v) && v > 0) appliedVersionsSet.add(v);
-        }
-      }
-      const isLegacyPreV3Backup = isLegacyPreV3BinarySchema(preTablesSet, appliedVersionsSet);
+      const preSchemaReport = await validateOpenDatabaseSchema(directExecutor, contextLabel);
+      const isLegacyPreV3Backup = preSchemaReport.isLegacyPreV3;
 
       await applyStructuredMigrations(runInTx, directExecutor);
 
@@ -969,6 +1090,7 @@ export class NativeSqliteAdapter implements DatabaseAdapter {
 
       await verifyConn.query('PRAGMA foreign_keys = ON;', []);
       await this.verifyIntegrityCheck(verifyConn, `${contextLabel} (post-migration)`);
+      await validateOpenDatabaseSchema(directExecutor, `${contextLabel} (post-migration)`);
       await assertForeignKeyIntegrity(directExecutor, `${contextLabel} (post-migration)`);
       const expectedCounts = await this.verifySchemaAndReadCounts(
         verifyConn,
@@ -984,11 +1106,329 @@ export class NativeSqliteAdapter implements DatabaseAdapter {
         isLegacyPreV3Backup,
         preservedHrTables,
         preservedHrRecordCount,
+        checksum: checksumRes.checksum,
+        checksumStatus: checksumRes.checksumStatus,
       };
     } finally {
       await this.safeCloseNamedConnection(NATIVE_SQLITE_RESTORE_VERIFY_DB_NAME, verifyConn);
       await this.safeDeleteNamedDatabase(NATIVE_SQLITE_RESTORE_VERIFY_DB_NAME);
       await this.bridge.cleanupStaging();
+    }
+  }
+
+  /**
+   * Executes a zero-Base64 atomic native restore directly from a verified file staged
+   * on disk by `BackupSchedulerPlugin.stageAndInspectSafBackup`.
+   * Keeps `.prev_guard` + WAL/SHM + `restore_journal.json` until `finalizeCommittedRestore`
+   * runs AFTER preferences and schedule settings are reapplied successfully.
+   */
+  async restoreFromNativeStagedFile(
+    stagedRelativePath: string,
+    options?: {
+      contextLabel?: string;
+      expectedChecksum?: string | null;
+      preservedHrSnapshot?: HrTablesSnapshot;
+      legacyHrPolicy?: RestoreLegacyHrPolicy;
+      reapplyLocalPrefs?: () => Promise<void>;
+    }
+  ): Promise<{
+    studentCount: number;
+    verifiedCounts: Record<string, number>;
+    isLegacyPreV3Backup: boolean;
+    preservedHrTables: boolean;
+    preservedHrRecordCount: number;
+    checksum?: string;
+    checksumStatus?: BackupChecksumStatus;
+  }> {
+    await this.waitForIdleWrites();
+    if (await this.isInTransaction()) {
+      throw new Error('لا يمكن استبدال قاعدة البيانات أثناء وجود معاملة نشطة.');
+    }
+
+    const {
+      acquireNativeRestoreLock,
+      releaseNativeRestoreLock,
+      executeNativeAtomicRestoreSwap,
+      commitNativeAtomicRestore,
+      rollbackNativeAtomicRestore,
+    } = await import('../services/backupSchedulerService');
+
+    const lockRes = await acquireNativeRestoreLock();
+    if (!lockRes.acquired || !lockRes.ownerToken) {
+      throw new Error(
+        lockRes.error || 'توجد عملية نسخ احتياطي أخرى قيد التنفيذ حالياً؛ يرجى الانتظار والمحاولة مجدداً.'
+      );
+    }
+    const ownerToken = lockRes.ownerToken;
+    const contextLabel = options?.contextLabel || 'ملف SAF الاحتياطي';
+    let swapped = false;
+    let lockFinalized = false;
+
+    try {
+      // Strictly flush WAL (require busy === 0) & close live connection before native swap
+      if (this.opened && this.db) {
+        await this.checkpointConnectionStrict(this.db, 'الاستبدال الذري من مجلد SAF', 3);
+        await this.safeCloseNamedConnection(this.dbName, this.db);
+        this.db = null;
+        this.opened = false;
+      }
+
+      const swapRes = await executeNativeAtomicRestoreSwap({
+        stagedRelativePath,
+        expectedChecksum: options?.expectedChecksum ?? null,
+        ownerToken,
+      });
+      if (!swapRes.success) {
+        if (swapRes.recoveryFailed) {
+          throw new Error(
+            `${swapRes.error || 'فشل الاستبدال الذري.'} — تعذر الاسترداد التلقائي: ${swapRes.recoveryError || 'يرجى إعادة تشغيل التطبيق بعد فحص نسخة الأمان.'}`
+          );
+        }
+        throw new Error(swapRes.error || 'فشل الاستبدال الذري لقاعدة البيانات.');
+      }
+      swapped = true;
+
+      // Reopen via @capacitor-community/sqlite, configure PRAGMAs, run migrations & full verification
+      const nextConn = await this.openOrRetrieveNamedConnection(this.dbName);
+      this.db = nextConn;
+      this.opened = true;
+      await this.configureAndVerifyPragmas(nextConn);
+      await this.verifyIntegrityCheck(nextConn, `${this.dbName} (${contextLabel})`);
+
+      const { directExecutor, runInTx } = this.buildConnectionRunner(nextConn);
+      await validateOpenDatabaseSchema(directExecutor, `${this.dbName} (${contextLabel})`);
+      await applyStructuredMigrations(runInTx, directExecutor);
+
+      const isLegacyPreV3Backup = Boolean(swapRes.isLegacyPreV3);
+      let preservedHrTables = false;
+      let preservedHrRecordCount = 0;
+      const legacyHrPolicy = options?.legacyHrPolicy ?? 'preserve_existing';
+      if (
+        isLegacyPreV3Backup &&
+        legacyHrPolicy === 'preserve_existing' &&
+        options?.preservedHrSnapshot &&
+        hasAnyRowsInSnapshot(options.preservedHrSnapshot)
+      ) {
+        const mergeRes = await runInTx((tx) =>
+          mergePreservedHrSnapshotInTx(tx, options.preservedHrSnapshot!)
+        );
+        preservedHrTables = mergeRes.mergedCount > 0;
+        preservedHrRecordCount = mergeRes.mergedCount;
+      }
+
+      // Re-apply preserved local storage & schedule preferences (throws on error -> triggers rollback!)
+      if (options?.reapplyLocalPrefs) {
+        await options.reapplyLocalPrefs();
+      }
+
+      await this.verifyIntegrityCheck(nextConn, `${this.dbName} (${contextLabel} final)`);
+      await validateOpenDatabaseSchema(directExecutor, `${this.dbName} (${contextLabel} final)`);
+      await assertForeignKeyIntegrity(directExecutor, `${this.dbName} (${contextLabel} final)`);
+      const actualCounts = await this.verifySchemaAndReadCounts(nextConn, this.dbName);
+      await this.checkpointConnectionStrict(nextConn, 'تثبيت الاستعادة', 3);
+
+      const commitRes = await commitNativeAtomicRestore(ownerToken);
+      if (!commitRes.committed) {
+        throw new Error(commitRes.error || 'فشل تثبيت الاستعادة بعد التحقق النهائي.');
+      }
+      lockFinalized = true;
+
+      this.lastMigrationReport = {
+        status: 'already_exists',
+        sourceId: 'existing_native_db',
+        verifiedCounts: actualCounts,
+      };
+      try {
+        await this.bridge.writeMarker({
+          version: 1,
+          completedAtIso: new Date().toISOString(),
+          sourceId: 'existing_native_db',
+          sourceChecksum: swapRes.checksum ?? null,
+          targetDatabase: `${this.dbName}SQLite.db`,
+          verifiedCounts: actualCounts,
+        });
+      } catch (markerErr) {
+        console.warn('Could not update native migration marker after SAF restore:', markerErr);
+      }
+
+      return {
+        studentCount: actualCounts.students ?? 0,
+        verifiedCounts: actualCounts,
+        isLegacyPreV3Backup,
+        preservedHrTables,
+        preservedHrRecordCount,
+        checksum: swapRes.checksum,
+        checksumStatus: swapRes.checksumStatus ?? (options?.expectedChecksum ? 'verified' : 'unavailable'),
+      };
+    } catch (restoreErr: any) {
+      // Close any partially reopened connection before rolling back via native prev_guard
+      if (this.db || this.opened) {
+        await this.safeCloseNamedConnection(this.dbName, this.db);
+        this.db = null;
+        this.opened = false;
+      }
+
+      let rollbackOk = !swapped;
+      let rollbackErrDetail = '';
+      if (swapped) {
+        try {
+          const rbRes = await rollbackNativeAtomicRestore(ownerToken);
+          lockFinalized = true; // Native rollback releases the lock only when ownerToken matches
+          rollbackOk = Boolean(rbRes?.rolledBack);
+          if (!rollbackOk) {
+            rollbackErrDetail = rbRes?.error || 'لم يتم تأكيد التراجع إلى النسخة السابقة (.prev_guard).';
+          }
+        } catch (rbErr: any) {
+          rollbackOk = false;
+          rollbackErrDetail = rbErr?.message || 'حدث استثناء أثناء التراجع إلى النسخة السابقة.';
+        }
+      }
+
+      if (!lockFinalized) {
+        const relRes = await releaseNativeRestoreLock(ownerToken);
+        if (!relRes.released) {
+          console.error('Could not release native restore lock:', relRes.error);
+        }
+      }
+
+      if (!rollbackOk) {
+        // DO NOT reopen the live DB if rollback failed — keep adapter closed & journal intact!
+        this.db = null;
+        this.opened = false;
+        throw new Error(
+          `فشلت الاستعادة كما فشل التراجع التلقائي إلى النسخة السابقة: ${rollbackErrDetail || 'خطأ غير معروف'}. تم إبقاء قاعدة البيانات مغلقة مع الاحتفاظ بسجل الاستعادة وملفات الحماية. (${restoreErr?.message || ''})`
+        );
+      }
+
+      // Only attempt reopening live DB after rollback succeeded (or swap never happened)
+      try {
+        const recoveredConn = await this.openOrRetrieveNamedConnection(this.dbName);
+        await this.configureAndVerifyPragmas(recoveredConn);
+        this.db = recoveredConn;
+        this.opened = true;
+      } catch (reopenErr: any) {
+        this.db = null;
+        this.opened = false;
+        console.error('CRITICAL: Failed reopening previous DB after failed SAF restore:', reopenErr);
+        throw new Error(
+          `فشلت الاستعادة وتعذر إعادة فتح قاعدة البيانات السابقة: ${reopenErr?.message || 'خطأ غير معروف'} (${restoreErr?.message || ''})`
+        );
+      }
+      throw restoreErr;
+    }
+  }
+
+  /**
+   * Direct zero-JS-RAM rollback from persistent native safety file (`al_edara_pre_restore.bak.db`).
+   */
+  async restoreFromNativeSafetyFileDirect(): Promise<{
+    studentCount: number;
+    verifiedCounts: Record<string, number>;
+    checksum?: string;
+  }> {
+    await this.waitForIdleWrites();
+    if (await this.isInTransaction()) {
+      throw new Error('لا يمكن استعادة نسخة الأمان أثناء وجود معاملة نشطة.');
+    }
+
+    const {
+      acquireNativeRestoreLock,
+      releaseNativeRestoreLock,
+      restoreFromNativePreRestoreSafetyFile,
+      commitNativeAtomicRestore,
+      rollbackNativeAtomicRestore,
+    } = await import('../services/backupSchedulerService');
+
+    const lockRes = await acquireNativeRestoreLock();
+    if (!lockRes.acquired || !lockRes.ownerToken) {
+      throw new Error(
+        lockRes.error || 'توجد عملية نسخ احتياطي أخرى قيد التنفيذ حالياً؛ يرجى الانتظار.'
+      );
+    }
+    const ownerToken = lockRes.ownerToken;
+    let swapped = false;
+    let lockFinalized = false;
+
+    try {
+      if (this.opened && this.db) {
+        await this.checkpointConnectionStrict(this.db, 'استعادة نسخة الأمان المحلية', 3);
+        await this.safeCloseNamedConnection(this.dbName, this.db);
+        this.db = null;
+        this.opened = false;
+      }
+
+      const swapRes = await restoreFromNativePreRestoreSafetyFile({ ownerToken });
+      if (!swapRes.success) {
+        throw new Error(swapRes.error || 'فشل استعادة نسخة الأمان المحلية مباشرة.');
+      }
+      swapped = true;
+
+      const nextConn = await this.openOrRetrieveNamedConnection(this.dbName);
+      this.db = nextConn;
+      this.opened = true;
+      await this.configureAndVerifyPragmas(nextConn);
+      await this.verifyIntegrityCheck(nextConn, `${this.dbName} (safety rollback)`);
+      const { directExecutor } = this.buildConnectionRunner(nextConn);
+      await validateOpenDatabaseSchema(directExecutor, `${this.dbName} (safety rollback)`);
+      await assertForeignKeyIntegrity(directExecutor, `${this.dbName} (safety rollback)`);
+      const actualCounts = await this.verifySchemaAndReadCounts(nextConn, this.dbName);
+      await this.checkpointConnectionStrict(nextConn, 'تثبيت استعادة نسخة الأمان', 3);
+
+      const commitRes = await commitNativeAtomicRestore(ownerToken);
+      if (!commitRes.committed) {
+        throw new Error(commitRes.error || 'فشل تثبيت استعادة نسخة الأمان.');
+      }
+      lockFinalized = true;
+
+      return {
+        studentCount: actualCounts.students ?? 0,
+        verifiedCounts: actualCounts,
+        checksum: swapRes.checksum,
+      };
+    } catch (err: any) {
+      if (this.db || this.opened) {
+        await this.safeCloseNamedConnection(this.dbName, this.db);
+        this.db = null;
+        this.opened = false;
+      }
+      let rollbackOk = !swapped;
+      let rbError = '';
+      if (swapped) {
+        try {
+          const rbRes = await rollbackNativeAtomicRestore(ownerToken);
+          lockFinalized = true;
+          rollbackOk = Boolean(rbRes?.rolledBack);
+          if (!rollbackOk) {
+            rbError = rbRes?.error || 'فشل التراجع عن استعادة نسخة الأمان.';
+          }
+        } catch (rbErr: any) {
+          rollbackOk = false;
+          rbError = rbErr?.message || 'استثناء أثناء التراجع.';
+        }
+      }
+      if (!lockFinalized) {
+        await releaseNativeRestoreLock(ownerToken);
+      }
+      if (!rollbackOk) {
+        this.db = null;
+        this.opened = false;
+        throw new Error(
+          `فشلت استعادة نسخة الأمان كما فشل التراجع التلقائي: ${rbError} (${err?.message || ''})`
+        );
+      }
+      try {
+        const recoveredConn = await this.openOrRetrieveNamedConnection(this.dbName);
+        await this.configureAndVerifyPragmas(recoveredConn);
+        this.db = recoveredConn;
+        this.opened = true;
+      } catch (reopenErr: any) {
+        this.db = null;
+        this.opened = false;
+        throw new Error(
+          `فشلت استعادة نسخة الأمان وتعذر إعادة فتح القاعدة السابقة: ${reopenErr?.message || ''}`
+        );
+      }
+      throw err;
     }
   }
 
@@ -999,6 +1439,8 @@ export class NativeSqliteAdapter implements DatabaseAdapter {
       contextLabel?: string;
       preservedHrSnapshot?: HrTablesSnapshot;
       legacyHrPolicy?: RestoreLegacyHrPolicy;
+      expectedChecksum?: string | null;
+      reapplyLocalPrefs?: () => Promise<void>;
     }
   ): Promise<{
     studentCount: number;
@@ -1006,65 +1448,113 @@ export class NativeSqliteAdapter implements DatabaseAdapter {
     isLegacyPreV3Backup: boolean;
     preservedHrTables: boolean;
     preservedHrRecordCount: number;
+    checksum?: string;
+    checksumStatus?: BackupChecksumStatus;
   }> {
     await this.waitForIdleWrites();
     if (await this.isInTransaction()) {
       throw new Error('لا يمكن استبدال قاعدة البيانات أثناء وجود معاملة نشطة.');
     }
 
-    const contextLabel = options?.contextLabel || 'ملف الاستعادة';
     const {
-      validatedBytes,
-      expectedCounts,
-      isLegacyPreV3Backup,
-      preservedHrTables,
-      preservedHrRecordCount,
-    } = await this.validateAndPrepareRestoreBytesInStaging(candidateBytes, contextLabel, {
-      preservedHrSnapshot: options?.preservedHrSnapshot,
-      legacyHrPolicy: options?.legacyHrPolicy,
-    });
+      acquireNativeRestoreLock,
+      releaseNativeRestoreLock,
+      executeNativeAtomicRestoreSwap,
+      commitNativeAtomicRestore,
+      rollbackNativeAtomicRestore,
+    } = await import('../services/backupSchedulerService');
+    const { stageBinaryForSafPlugin, deleteNativeDataFile } = await import(
+      '../services/nativeStorage'
+    );
 
-    let previousBytesSnapshot: Uint8Array | null = null;
-    if (this.opened && this.db) {
-      previousBytesSnapshot = await this.exportSnapshotFromConnection(
-        this.db,
-        `_prerestore_safety_${Date.now()}.db`
+    const lockRes = await acquireNativeRestoreLock();
+    if (!lockRes.acquired || !lockRes.ownerToken) {
+      throw new Error(
+        lockRes.error || 'توجد عملية نسخ احتياطي أخرى قيد التنفيذ حالياً؛ يرجى الانتظار والمحاولة مجدداً.'
       );
-      if (options?.savePreRestoreBackup !== false && this.bridge.savePreRestoreSafetyBackup) {
-        const saved = await this.bridge.savePreRestoreSafetyBackup(previousBytesSnapshot);
-        if (!saved) {
-          throw new Error('تعذر حفظ نسخة الأمان التلقائية قبل الاستبدال؛ تم إيقاف الاستعادة حمايةً للبيانات.');
-        }
-      }
-      await this.checkpointWal('TRUNCATE');
-      await this.safeCloseNamedConnection(this.dbName, this.db);
-      this.db = null;
-      this.opened = false;
     }
+    const ownerToken = lockRes.ownerToken;
+    const contextLabel = options?.contextLabel || 'ملف الاستعادة';
+    let stagedPath: string | null = null;
+    let swapped = false;
+    let lockFinalized = false;
 
-    const installTargetBytes = async (bytesToInstall: Uint8Array): Promise<ISQLiteDBConnection> => {
-      await this.safeDeleteNamedDatabase(this.dbName);
-      const stagedTarget = await this.bridge.stageLegacyBytes(bytesToInstall, `${this.dbName}.db`);
-      try {
-        await this.sqlite.addSQLiteSuffix(stagedTarget.pluginFolderPath, [stagedTarget.fileName]);
-      } finally {
-        await this.bridge.cleanupStaging();
+    try {
+      const {
+        validatedBytes,
+        expectedCounts,
+        isLegacyPreV3Backup,
+        preservedHrTables,
+        preservedHrRecordCount,
+        checksum,
+        checksumStatus,
+      } = await this.validateAndPrepareRestoreBytesInStaging(candidateBytes, contextLabel, {
+        preservedHrSnapshot: options?.preservedHrSnapshot,
+        legacyHrPolicy: options?.legacyHrPolicy,
+        expectedChecksum: options?.expectedChecksum,
+      });
+
+      // Export & save verified pre-restore safety backup before closing live connection
+      if (this.opened && this.db) {
+        await this.checkpointConnectionStrict(this.db, 'أخذ نسخة الأمان قبل الاستبدال', 3);
+        const previousBytesSnapshot = await this.exportSnapshotFromConnection(
+          this.db,
+          `_prerestore_safety_${Date.now()}.db`
+        );
+        if (options?.savePreRestoreBackup !== false && this.bridge.savePreRestoreSafetyBackup) {
+          const saved = await this.bridge.savePreRestoreSafetyBackup(previousBytesSnapshot);
+          if (!saved) {
+            throw new Error('تعذر حفظ نسخة الأمان التلقائية والتحقق منها قبل الاستبدال؛ تم إيقاف الاستعادة حمايةً للبيانات.');
+          }
+        }
+        await this.checkpointConnectionStrict(this.db, 'إغلاق القاعدة قبل الاستبدال', 3);
+        await this.safeCloseNamedConnection(this.dbName, this.db);
+        this.db = null;
+        this.opened = false;
       }
+
+      // Stage validated bytes on disk and perform NON-DELETING journaled native swap
+      const staged = await stageBinaryForSafPlugin(validatedBytes, '_native_restore_stage.db');
+      stagedPath = staged.relativePath;
+
+      const swapRes = await executeNativeAtomicRestoreSwap({
+        stagedRelativePath: staged.relativePath,
+        expectedChecksum: staged.checksum,
+        ownerToken,
+      });
+      if (!swapRes.success) {
+        if (swapRes.recoveryFailed) {
+          throw new Error(
+            `${swapRes.error || 'فشل الاستبدال الذري.'} — تعذر الاسترداد التلقائي: ${swapRes.recoveryError || 'يرجى فحص نسخة الأمان قبل إعادة الفتح.'}`
+          );
+        }
+        throw new Error(swapRes.error || 'فشل الاستبدال الذري لقاعدة البيانات.');
+      }
+      swapped = true;
+
       const nextConn = await this.openOrRetrieveNamedConnection(this.dbName);
+      this.db = nextConn;
+      this.opened = true;
       await this.configureAndVerifyPragmas(nextConn);
       await this.verifyIntegrityCheck(nextConn, `${this.dbName} (${contextLabel})`);
       const { directExecutor } = this.buildConnectionRunner(nextConn);
+      await validateOpenDatabaseSchema(directExecutor, `${this.dbName} (${contextLabel})`);
       await assertForeignKeyIntegrity(directExecutor, `${this.dbName} (${contextLabel})`);
-      return nextConn;
-    };
 
-    try {
-      const nextConn = await installTargetBytes(validatedBytes);
+      if (options?.reapplyLocalPrefs) {
+        await options.reapplyLocalPrefs();
+      }
+
       const actualCounts = await this.verifySchemaAndReadCounts(nextConn, this.dbName);
       await this.verifyTargetCountsMatch(expectedCounts, actualCounts, contextLabel);
+      await this.checkpointConnectionStrict(nextConn, 'تثبيت الاستبدال', 3);
 
-      this.db = nextConn;
-      this.opened = true;
+      const commitRes = await commitNativeAtomicRestore(ownerToken);
+      if (!commitRes.committed) {
+        throw new Error(commitRes.error || 'فشل تثبيت الاستعادة بعد التحقق النهائي.');
+      }
+      lockFinalized = true;
+
       this.lastMigrationReport = {
         status: 'already_exists',
         sourceId: 'existing_native_db',
@@ -1090,21 +1580,64 @@ export class NativeSqliteAdapter implements DatabaseAdapter {
         isLegacyPreV3Backup,
         preservedHrTables,
         preservedHrRecordCount,
+        checksum,
+        checksumStatus,
       };
-    } catch (replaceErr) {
-      // Automatic atomic rollback to previous snapshot if target activation failed
-      if (previousBytesSnapshot) {
+    } catch (replaceErr: any) {
+      if (this.db || this.opened) {
+        await this.safeCloseNamedConnection(this.dbName, this.db);
+        this.db = null;
+        this.opened = false;
+      }
+
+      let rollbackOk = !swapped;
+      let rollbackErrDetail = '';
+      if (swapped) {
         try {
-          const recoveredConn = await installTargetBytes(previousBytesSnapshot);
-          this.db = recoveredConn;
-          this.opened = true;
-        } catch (recoveryErr) {
-          this.db = null;
-          this.opened = false;
-          console.error('CRITICAL: Failed recovering previous DB after failed restore:', recoveryErr);
+          const rbRes = await rollbackNativeAtomicRestore(ownerToken);
+          lockFinalized = true;
+          rollbackOk = Boolean(rbRes?.rolledBack);
+          if (!rollbackOk) {
+            rollbackErrDetail = rbRes?.error || 'لم يتم تأكيد التراجع إلى النسخة السابقة (.prev_guard).';
+          }
+        } catch (rbErr: any) {
+          rollbackOk = false;
+          rollbackErrDetail = rbErr?.message || 'حدث استثناء أثناء التراجع إلى النسخة السابقة.';
         }
       }
+
+      if (!rollbackOk) {
+        this.db = null;
+        this.opened = false;
+        throw new Error(
+          `فشلت الاستعادة كما فشل التراجع التلقائي إلى النسخة السابقة: ${rollbackErrDetail || 'خطأ غير معروف'}. تم إبقاء قاعدة البيانات مغلقة مع الاحتفاظ بسجل الاستعادة وملفات الحماية. (${replaceErr?.message || ''})`
+        );
+      }
+
+      try {
+        const recoveredConn = await this.openOrRetrieveNamedConnection(this.dbName);
+        await this.configureAndVerifyPragmas(recoveredConn);
+        this.db = recoveredConn;
+        this.opened = true;
+      } catch (recoveryErr: any) {
+        this.db = null;
+        this.opened = false;
+        console.error('CRITICAL: Failed recovering previous DB after failed restore:', recoveryErr);
+        throw new Error(
+          `فشلت الاستعادة وتعذر إعادة فتح قاعدة البيانات السابقة: ${recoveryErr?.message || 'خطأ غير معروف'} (${replaceErr?.message || ''})`
+        );
+      }
       throw replaceErr;
+    } finally {
+      if (stagedPath) {
+        await deleteNativeDataFile(stagedPath).catch(() => {});
+      }
+      if (!lockFinalized) {
+        const relRes = await releaseNativeRestoreLock(ownerToken);
+        if (!relRes.released) {
+          console.error('Could not release native restore lock:', relRes.error);
+        }
+      }
     }
   }
 
@@ -1114,6 +1647,7 @@ export class NativeSqliteAdapter implements DatabaseAdapter {
       schemaVersion?: unknown;
       preservedHrSnapshot?: HrTablesSnapshot;
       legacyHrPolicy?: RestoreLegacyHrPolicy;
+      reapplyLocalPrefs?: () => Promise<void>;
     }
   ): Promise<{
     studentCount: number;
@@ -1167,6 +1701,7 @@ export class NativeSqliteAdapter implements DatabaseAdapter {
     const replaceRes = await this.atomicReplaceNativeDatabase(builtBytes, {
       savePreRestoreBackup: true,
       contextLabel: 'نسخة JSON الاحتياطية',
+      reapplyLocalPrefs: options?.reapplyLocalPrefs,
     });
 
     return {

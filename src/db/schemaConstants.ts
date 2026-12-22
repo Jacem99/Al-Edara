@@ -61,6 +61,15 @@ export interface RestoreBackupOptions {
    * wipes department, employee, attendance, audit, or payroll history.
    */
   legacyHrPolicy?: RestoreLegacyHrPolicy;
+  /**
+   * Optional trusted FNV-64 checksum to verify against the backup bytes.
+   * Restore hard-fails if provided and mismatched.
+   */
+  expectedChecksum?: string | null;
+  /**
+   * Explicit user confirmation when restoring an older backup that may overwrite newer records.
+   */
+  confirmOlderBackup?: boolean;
 }
 
 export interface RestoreBackupResult {
@@ -70,6 +79,9 @@ export interface RestoreBackupResult {
   preservedHrTables?: boolean;
   preservedHrRecordCount?: number;
   isLegacyPreV3Backup?: boolean;
+  checksumStatus?: 'verified' | 'unavailable' | 'mismatch';
+  checksum?: string;
+  warnings?: string[];
 }
 
 /**

@@ -24,6 +24,7 @@ import {
 import { Student } from '../../types';
 import {
   recordSingleAttendance,
+  getExistingAttendanceRecord,
   getWeeklyProgressForStudents,
   formatEnglishTime,
 } from '../../services/dataService';
@@ -33,6 +34,10 @@ import { openNativeAppSettings } from '../../services/nativeExternalLauncher';
 import { NumericInput } from './NumericInput';
 import { ModernSelect } from './ModernSelect';
 import { canShowWordRecitation } from '../../constants/subjects';
+import {
+  DEFAULT_ATTENDANCE_FLAGS,
+  composeAttendanceNotes,
+} from '../../constants/attendanceNotes';
 
 const FRONT_CAMERA_KEYWORDS = ['front', 'user', 'selfie', 'facetime', 'أمامية', 'امامية', 'سيلفي'];
 const REAR_CAMERA_KEYWORDS = ['back', 'rear', 'environment', 'خلفية', 'خلفيه'];
@@ -688,16 +693,30 @@ export const CameraBarcodeScannerModal: React.FC<CameraBarcodeScannerModalProps>
           groupSubject,
           matchedStudent.group_subject
         );
-        const teacherNotesParts: string[] = [];
+        const customSegments: string[] = [];
         if (isMakeupOtherGroup) {
-          teacherNotesParts.push(
+          customSegments.push(
             `حضور تعويض من مجموعة: ${matchedStudent.group_name || 'مجموعة أخرى'}`
           );
         }
-        if (allowRecitationNote) {
-          teacherNotesParts.push('لم يكن هناك تسميع للحصة');
-        }
+        const defaultTeacherNotes = composeAttendanceNotes(
+          { ...DEFAULT_ATTENDANCE_FLAGS, customSegments },
+          { includeRecitation: allowRecitationNote }
+        );
         try {
+          const existingRecord = await getExistingAttendanceRecord(
+            matchedStudent.id,
+            groupId,
+            lessonDate
+          );
+          const preservedNotes =
+            existingRecord?.status === 'present' && existingRecord.teacher_notes?.trim()
+              ? existingRecord.teacher_notes
+              : defaultTeacherNotes;
+          const preservedHomework =
+            existingRecord?.status === 'present' && existingRecord.homework_status
+              ? existingRecord.homework_status
+              : 'completed';
           await recordSingleAttendance({
             student_id: matchedStudent.id,
             group_id: groupId,
@@ -705,8 +724,8 @@ export const CameraBarcodeScannerModal: React.FC<CameraBarcodeScannerModalProps>
             lesson_date: lessonDate,
             status: 'present',
             attendance_time: currentTime,
-            homework_status: 'completed',
-            teacher_notes: teacherNotesParts.join(' | '),
+            homework_status: preservedHomework,
+            teacher_notes: preservedNotes,
           });
 
           const progressMap = await getWeeklyProgressForStudents(

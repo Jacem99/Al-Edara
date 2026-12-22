@@ -37,7 +37,17 @@ import {
   getEffectiveSenderDepartment,
   getWhatsAppPickerHandler,
 } from './senderDepartmentService';
-import { DEFAULT_MESSAGE_TEMPLATES } from '../constants/messageTemplates';
+import {
+  DEFAULT_MESSAGE_TEMPLATES,
+  normalizeAttendanceTemplate,
+} from '../constants/messageTemplates';
+import {
+  DEFAULT_ATTENDANCE_FLAGS,
+  calculateStudentLateMinutes,
+  composeAttendanceNotes,
+  resolveGroupStartTimeForDate,
+} from '../constants/attendanceNotes';
+import { canShowWordRecitation } from '../constants/subjects';
 import { sound } from './soundService';
 
 export function formatLocalDate(dt: Date = new Date()): string {
@@ -67,8 +77,7 @@ export async function getTeacherSettings(): Promise<TeacherSettings> {
   return {
     ...DEFAULT_MESSAGE_TEMPLATES,
     ...row,
-    whatsapp_attendance_template:
-      row.whatsapp_attendance_template || DEFAULT_MESSAGE_TEMPLATES.whatsapp_attendance_template,
+    whatsapp_attendance_template: normalizeAttendanceTemplate(row.whatsapp_attendance_template),
     whatsapp_absence_template:
       row.whatsapp_absence_template || DEFAULT_MESSAGE_TEMPLATES.whatsapp_absence_template,
     whatsapp_general_template:
@@ -1539,6 +1548,418 @@ export async function bulkImportStudents(
   });
 }
 
+export interface ExcelImportGroupRow {
+  rowNumber: number;
+  name: string;
+  center_name?: string;
+  stage?: string;
+  grade?: string;
+  subject?: string;
+  lesson_days: string[];
+  day_schedules?: Record<string, DayScheduleTime>;
+  weekly_days_count?: number;
+  hours_count?: number;
+  start_time: string;
+  end_time: string;
+  price_per_lesson: number;
+  monthly_price: number;
+  whatsapp_group_link?: string;
+  notes?: string;
+}
+
+export interface BulkImportGroupsOptions {
+  duplicateMode: 'skip_existing' | 'update_existing';
+  autoCreateMissingCenters: boolean;
+  fallbackCenterId?: number;
+}
+
+export interface BulkImportGroupsResult {
+  totalRows: number;
+  insertedCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  createdCentersCount: number;
+}
+
+/**
+ * Bulk imports/restores educational groups from Excel rows inside a single SQLite transaction.
+ * Matches existing groups by (center_id, normalized name) so updates preserve linked students/records.
+ */
+export async function bulkImportGroups(
+  rows: ExcelImportGroupRow[],
+  options: BulkImportGroupsOptions
+): Promise<BulkImportGroupsResult> {
+  return dbTransaction(async (tx) => {
+    const centersRows = await tx.query<{ id: number; name: string }>(
+      'SELECT id, name FROM educational_centers'
+    );
+    const centerMap = new Map<string, number>();
+    let firstCenterId: number | null = options.fallbackCenterId ?? null;
+    for (const r of centersRows) {
+      const cId = Number(r.id);
+      const cName = String(r.name || '');
+      if (!firstCenterId) firstCenterId = cId;
+      centerMap.set(normalizeArabicLookupKey(cName), cId);
+    }
+
+    const teacherSubjRow = await tx.queryOne<{ subject_name: string | null }>(
+      'SELECT subject_name FROM teachers_settings WHERE id = 1'
+    );
+    const defaultSubject = String(teacherSubjRow?.subject_name || 'المادة العامة');
+
+    const existingGroupsRows = await tx.query<{ id: number; center_id: number; name: string }>(
+      'SELECT id, center_id, name FROM educational_groups'
+    );
+    const existingGroupByCenterAndName = new Map<string, number>();
+    for (const g of existingGroupsRows) {
+      const key = `${Number(g.center_id)}|${normalizeArabicLookupKey(String(g.name || ''))}`;
+      existingGroupByCenterAndName.set(key, Number(g.id));
+    }
+
+    let createdCentersCount = 0;
+    let insertedCount = 0;
+    let updatedCount = 0;
+    let skippedCount = 0;
+
+    const NO_CENTER_NORM = normalizeArabicLookupKey('بدون سنتر');
+    const MAIN_CENTER_NORM = normalizeArabicLookupKey('السنتر الرئيسي');
+
+    const ensureCenterForGroup = async (centerNameRaw?: string): Promise<number> => {
+      const cleaned = (centerNameRaw || '').trim();
+      const norm = normalizeArabicLookupKey(cleaned);
+      if (norm && norm !== '-' && norm !== NO_CENTER_NORM) {
+        const existing = centerMap.get(norm);
+        if (existing) return existing;
+
+        if (options.autoCreateMissingCenters) {
+          const ins = await tx.run(
+            `INSERT INTO educational_centers (name, location, created_at, is_active)
+             VALUES (?, ?, datetime('now', 'localtime'), 1)`,
+            [cleaned, 'تم إنشاؤه تلقائياً عند استرداد المجموعات']
+          );
+          const newId = Number(ins.lastInsertRowId || 0);
+          centerMap.set(norm, newId);
+          if (!firstCenterId) firstCenterId = newId;
+          createdCentersCount++;
+          return newId;
+        }
+      }
+
+      if (firstCenterId) return firstCenterId;
+      const ins = await tx.run(
+        `INSERT INTO educational_centers (name, location, created_at, is_active)
+         VALUES ('السنتر الرئيسي', 'تم إنشاؤه تلقائياً', datetime('now', 'localtime'), 1)`
+      );
+      firstCenterId = Number(ins.lastInsertRowId || 0);
+      centerMap.set(MAIN_CENTER_NORM, firstCenterId);
+      createdCentersCount++;
+      return firstCenterId;
+    };
+
+    for (const row of rows) {
+      const cleanName = (row.name || '').trim();
+      if (!cleanName) {
+        skippedCount++;
+        continue;
+      }
+
+      const centerId = await ensureCenterForGroup(row.center_name);
+      const normGroupKey = `${centerId}|${normalizeArabicLookupKey(cleanName)}`;
+      const existingGroupId = existingGroupByCenterAndName.get(normGroupKey);
+
+      const cleanDays =
+        Array.isArray(row.lesson_days) && row.lesson_days.length > 0
+          ? Array.from(new Set(row.lesson_days.map((d) => String(d).trim()).filter(Boolean)))
+          : ['السبت', 'الثلاثاء'];
+      const fallbackStart = (row.start_time || '').trim() || '16:00';
+      const fallbackEnd = (row.end_time || '').trim() || '18:00';
+      const normalizedSchedules = buildNormalizedDaySchedules(
+        cleanDays,
+        row.day_schedules,
+        fallbackStart,
+        fallbackEnd
+      );
+      const primarySchedule = normalizedSchedules[cleanDays[0]];
+      const primaryStart = primarySchedule?.start_time || fallbackStart;
+      const primaryEnd = primarySchedule?.end_time || fallbackEnd;
+      const weeklyDaysCount = Math.max(
+        1,
+        Math.min(7, Number(row.weekly_days_count) || cleanDays.length || 2)
+      );
+      const hoursCount = Math.max(1, Math.min(12, Number(row.hours_count) || 2));
+      const pricePerLesson = Math.max(0, Number(row.price_per_lesson) || 0);
+      const monthlyPrice = Math.max(0, Number(row.monthly_price) || 0);
+      const stageVal = (row.stage || '').trim() || 'الثانوية';
+      const gradeVal = (row.grade || '').trim() || 'الصف الأول الثانوي';
+      const subjectVal = (row.subject || '').trim() || defaultSubject;
+      const waLink = normalizeWhatsAppGroupUrl(row.whatsapp_group_link) || null;
+      const notesVal = row.notes?.trim() || null;
+
+      if (existingGroupId && existingGroupId > 0) {
+        if (options.duplicateMode === 'skip_existing') {
+          skippedCount++;
+          continue;
+        }
+        await tx.run(
+          `UPDATE educational_groups
+           SET stage = ?,
+               grade = ?,
+               subject = ?,
+               lesson_days = ?,
+               day_schedules = ?,
+               weekly_days_count = ?,
+               hours_count = ?,
+               start_time = ?,
+               end_time = ?,
+               price_per_lesson = ?,
+               monthly_price = ?,
+               whatsapp_group_link = COALESCE(?, whatsapp_group_link),
+               notes = COALESCE(?, notes)
+           WHERE id = ?`,
+          [
+            stageVal,
+            gradeVal,
+            subjectVal,
+            JSON.stringify(cleanDays),
+            JSON.stringify(normalizedSchedules),
+            weeklyDaysCount,
+            hoursCount,
+            primaryStart,
+            primaryEnd,
+            pricePerLesson,
+            monthlyPrice,
+            waLink,
+            notesVal,
+            existingGroupId,
+          ]
+        );
+        updatedCount++;
+      } else {
+        const ins = await tx.run(
+          `INSERT INTO educational_groups (
+            center_id, name, stage, grade, subject,
+            lesson_days, day_schedules, weekly_days_count, hours_count,
+            start_time, end_time, price_per_lesson, monthly_price,
+            whatsapp_group_link, notes, created_at, is_active
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'), 1)`,
+          [
+            centerId,
+            cleanName,
+            stageVal,
+            gradeVal,
+            subjectVal,
+            JSON.stringify(cleanDays),
+            JSON.stringify(normalizedSchedules),
+            weeklyDaysCount,
+            hoursCount,
+            primaryStart,
+            primaryEnd,
+            pricePerLesson,
+            monthlyPrice,
+            waLink,
+            notesVal,
+          ]
+        );
+        const newGroupId = Number(ins.lastInsertRowId || 0);
+        existingGroupByCenterAndName.set(normGroupKey, newGroupId);
+        if (waLink && newGroupId > 0) {
+          await tx.run(
+            `INSERT INTO whatsapp_group_links (group_name, group_link, educational_group_id, notes, created_at)
+             VALUES (?, ?, ?, ?, datetime('now', 'localtime'))`,
+            [`جروب ${cleanName}`, waLink, newGroupId, 'مسجل تلقائياً عند استرداد المجموعات']
+          );
+        }
+        insertedCount++;
+      }
+    }
+
+    return {
+      totalRows: rows.length,
+      insertedCount,
+      updatedCount,
+      skippedCount,
+      createdCentersCount,
+    };
+  });
+}
+
+export interface ExcelImportCenterRow {
+  rowNumber: number;
+  name: string;
+  location?: string;
+  teacher_name?: string;
+  teacher_phone?: string;
+  assistant_name?: string;
+  notes?: string;
+}
+
+export interface BulkImportCentersResult {
+  totalRows: number;
+  insertedCount: number;
+  updatedCount: number;
+  skippedCount: number;
+}
+
+/**
+ * Bulk imports/restores educational centers from Excel rows inside a single SQLite transaction.
+ * Matches existing centers by normalized name so updates preserve all linked groups and students.
+ */
+export async function bulkImportCenters(
+  rows: ExcelImportCenterRow[],
+  options: { duplicateMode: 'skip_existing' | 'update_existing' }
+): Promise<BulkImportCentersResult> {
+  return dbTransaction(async (tx) => {
+    const existingRows = await tx.query<{ id: number; name: string }>(
+      'SELECT id, name FROM educational_centers'
+    );
+    const centerIdByName = new Map<string, number>();
+    for (const r of existingRows) {
+      centerIdByName.set(normalizeArabicLookupKey(String(r.name || '')), Number(r.id));
+    }
+
+    let insertedCount = 0;
+    let updatedCount = 0;
+    let skippedCount = 0;
+
+    for (const row of rows) {
+      const cleanName = (row.name || '').trim();
+      if (!cleanName) {
+        skippedCount++;
+        continue;
+      }
+      const normKey = normalizeArabicLookupKey(cleanName);
+      const existingId = centerIdByName.get(normKey);
+
+      const locationVal = row.location?.trim() || null;
+      const teacherNameVal = row.teacher_name?.trim() || null;
+      const teacherPhoneVal = row.teacher_phone?.trim() || null;
+      const assistantNameVal = row.assistant_name?.trim() || null;
+      const notesVal = row.notes?.trim() || null;
+
+      if (existingId && existingId > 0) {
+        if (options.duplicateMode === 'skip_existing') {
+          skippedCount++;
+          continue;
+        }
+        await tx.run(
+          `UPDATE educational_centers
+           SET location = COALESCE(?, location),
+               teacher_name = COALESCE(?, teacher_name),
+               teacher_phone = COALESCE(?, teacher_phone),
+               assistant_name = COALESCE(?, assistant_name),
+               notes = COALESCE(?, notes)
+           WHERE id = ?`,
+          [locationVal, teacherNameVal, teacherPhoneVal, assistantNameVal, notesVal, existingId]
+        );
+        updatedCount++;
+      } else {
+        const ins = await tx.run(
+          `INSERT INTO educational_centers (
+            name, location, teacher_name, teacher_phone, assistant_name, notes, created_at, is_active
+          ) VALUES (?, ?, ?, ?, ?, ?, datetime('now', 'localtime'), 1)`,
+          [
+            cleanName,
+            locationVal || '',
+            teacherNameVal,
+            teacherPhoneVal,
+            assistantNameVal,
+            notesVal,
+          ]
+        );
+        centerIdByName.set(normKey, Number(ins.lastInsertRowId || 0));
+        insertedCount++;
+      }
+    }
+
+    return {
+      totalRows: rows.length,
+      insertedCount,
+      updatedCount,
+      skippedCount,
+    };
+  });
+}
+
+export interface ExcelImportSubjectRow {
+  rowNumber: number;
+  name: string;
+  stage?: string;
+  notes?: string;
+}
+
+export interface BulkImportSubjectsResult {
+  totalRows: number;
+  insertedCount: number;
+  updatedCount: number;
+  skippedCount: number;
+}
+
+/**
+ * Bulk imports/restores subjects from Excel rows inside a single SQLite transaction.
+ * Matches existing subjects by normalized name to satisfy the UNIQUE constraint safely.
+ */
+export async function bulkImportSubjects(
+  rows: ExcelImportSubjectRow[],
+  options: { duplicateMode: 'skip_existing' | 'update_existing' }
+): Promise<BulkImportSubjectsResult> {
+  return dbTransaction(async (tx) => {
+    const existingRows = await tx.query<{ id: number; name: string }>(
+      'SELECT id, name FROM subjects'
+    );
+    const subjectIdByName = new Map<string, number>();
+    for (const r of existingRows) {
+      subjectIdByName.set(normalizeArabicLookupKey(String(r.name || '')), Number(r.id));
+    }
+
+    let insertedCount = 0;
+    let updatedCount = 0;
+    let skippedCount = 0;
+
+    for (const row of rows) {
+      const cleanName = (row.name || '').trim();
+      if (!cleanName) {
+        skippedCount++;
+        continue;
+      }
+      const normKey = normalizeArabicLookupKey(cleanName);
+      const existingId = subjectIdByName.get(normKey);
+
+      const stageVal = row.stage?.trim() || null;
+      const notesVal = row.notes?.trim() || null;
+
+      if (existingId && existingId > 0) {
+        if (options.duplicateMode === 'skip_existing') {
+          skippedCount++;
+          continue;
+        }
+        await tx.run(
+          `UPDATE subjects
+           SET stage = COALESCE(?, stage),
+               notes = COALESCE(?, notes)
+           WHERE id = ?`,
+          [stageVal, notesVal, existingId]
+        );
+        updatedCount++;
+      } else {
+        const ins = await tx.run(
+          `INSERT INTO subjects (name, stage, notes, created_at)
+           VALUES (?, ?, ?, datetime('now', 'localtime'))`,
+          [cleanName, stageVal || 'عامة', notesVal]
+        );
+        subjectIdByName.set(normKey, Number(ins.lastInsertRowId || 0));
+        insertedCount++;
+      }
+    }
+
+    return {
+      totalRows: rows.length,
+      insertedCount,
+      updatedCount,
+      skippedCount,
+    };
+  });
+}
+
 /* =========================================================================
    5. ATTENDANCE & ABSENCE
    ========================================================================= */
@@ -1948,17 +2369,45 @@ export async function recordSingleAttendance(data: {
         : formatEnglishTime(new Date())
       : null;
 
-  const targetGroup = await dbQueryOne<{ center_id: number }>(
-    'SELECT center_id FROM educational_groups WHERE id = ?',
+  const targetGroup = await dbQueryOne<{
+    center_id: number;
+    subject?: string | null;
+    start_time?: string | null;
+    day_schedules?: string | null;
+  }>(
+    'SELECT center_id, subject, start_time, day_schedules FROM educational_groups WHERE id = ?',
     [data.group_id]
   );
   const canonicalCenterId = targetGroup?.center_id ?? data.center_id;
+  const scheduledStartTime = resolveGroupStartTimeForDate(targetGroup, data.lesson_date);
+  const lateMinutes = calculateStudentLateMinutes(time, scheduledStartTime, data.status);
+
+  let finalTeacherNotes: string | null = data.teacher_notes?.trim() || null;
+  if (data.status === 'present' && !finalTeacherNotes) {
+    const existing = await dbQueryOne<{ status: string; teacher_notes: string | null }>(
+      'SELECT status, teacher_notes FROM attendance_records WHERE student_id = ? AND lesson_date = ? AND group_id = ?',
+      [data.student_id, data.lesson_date, data.group_id]
+    );
+    if (existing?.status === 'present' && existing.teacher_notes?.trim()) {
+      finalTeacherNotes = existing.teacher_notes.trim();
+    } else {
+      const studentRow = await dbQueryOne<{ group_subject?: string | null }>(
+        'SELECT g.subject AS group_subject FROM students s LEFT JOIN educational_groups g ON s.group_id = g.id WHERE s.id = ?',
+        [data.student_id]
+      );
+      const includeRecitation = canShowWordRecitation(
+        targetGroup?.subject,
+        studentRow?.group_subject
+      );
+      finalTeacherNotes = composeAttendanceNotes(DEFAULT_ATTENDANCE_FLAGS, { includeRecitation });
+    }
+  }
 
   await dbRun(
     `INSERT INTO attendance_records (
       student_id, group_id, center_id, lesson_date, status,
-      attendance_time, homework_status, teacher_notes, session_number, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'), datetime('now', 'localtime'))
+      attendance_time, homework_status, teacher_notes, session_number, late_minutes, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'), datetime('now', 'localtime'))
     ON CONFLICT(student_id, lesson_date, group_id) DO UPDATE SET
       center_id = excluded.center_id,
       status = excluded.status,
@@ -1966,6 +2415,7 @@ export async function recordSingleAttendance(data: {
       homework_status = excluded.homework_status,
       teacher_notes = excluded.teacher_notes,
       session_number = COALESCE(excluded.session_number, attendance_records.session_number),
+      late_minutes = excluded.late_minutes,
       updated_at = datetime('now', 'localtime')`,
     [
       data.student_id,
@@ -1975,9 +2425,23 @@ export async function recordSingleAttendance(data: {
       data.status,
       time,
       data.homework_status || 'completed',
-      data.teacher_notes?.trim() || null,
+      finalTeacherNotes,
       data.session_number ?? null,
+      lateMinutes,
     ]
+  );
+}
+
+export async function getExistingAttendanceRecord(
+  studentId: number,
+  groupId: number,
+  lessonDate: string
+): Promise<AttendanceRecord | null> {
+  return (
+    (await dbQueryOne<AttendanceRecord>(
+      'SELECT * FROM attendance_records WHERE student_id = ? AND group_id = ? AND lesson_date = ?',
+      [studentId, groupId, lessonDate]
+    )) || null
   );
 }
 
@@ -4087,20 +4551,36 @@ export async function bulkImportAttendanceRecords(
       centerMap.set(normalizeArabicLookupKey(cName), cId);
     }
 
-    const groupRows = await tx.query<{ id: number; center_id: number; name: string; stage: string; grade: string }>(
-      'SELECT id, center_id, name, stage, grade FROM educational_groups'
-    );
-    const groupByCenterAndName = new Map<string, { id: number; center_id: number; stage: string; grade: string }>();
-    const groupByNameOnly = new Map<string, { id: number; center_id: number; stage: string; grade: string }>();
-    const groupById = new Map<number, { id: number; center_id: number; stage: string; grade: string }>();
-    let fallbackGroup: { id: number; center_id: number; stage: string; grade: string } | null = null;
+    type CachedGroupInfo = {
+      id: number;
+      center_id: number;
+      stage: string;
+      grade: string;
+      start_time?: string | null;
+      day_schedules?: string | null;
+    };
+    const groupRows = await tx.query<{
+      id: number;
+      center_id: number;
+      name: string;
+      stage: string;
+      grade: string;
+      start_time?: string | null;
+      day_schedules?: string | null;
+    }>('SELECT id, center_id, name, stage, grade, start_time, day_schedules FROM educational_groups');
+    const groupByCenterAndName = new Map<string, CachedGroupInfo>();
+    const groupByNameOnly = new Map<string, CachedGroupInfo>();
+    const groupById = new Map<number, CachedGroupInfo>();
+    let fallbackGroup: CachedGroupInfo | null = null;
 
     for (const r of groupRows) {
-      const gObj = {
+      const gObj: CachedGroupInfo = {
         id: Number(r.id),
         center_id: Number(r.center_id),
         stage: String(r.stage || 'الثانوية'),
         grade: String(r.grade || 'الصف الأول الثانوي'),
+        start_time: r.start_time ?? '16:00',
+        day_schedules: r.day_schedules ?? null,
       };
       const gNameNorm = normalizeArabicLookupKey(String(r.name || ''));
       groupById.set(gObj.id, gObj);
@@ -4200,15 +4680,16 @@ export async function bulkImportAttendanceRecords(
       ) VALUES (?, ?, ?, ?, ?, ?, '', NULL, ?, 0, 'none', 0, 'تم إنشاؤه تلقائياً عند استيراد سجل الحضور', 0, datetime('now', 'localtime'))`;
     const insertAttendanceSql = `INSERT INTO attendance_records (
         student_id, group_id, center_id, lesson_date, status,
-        attendance_time, homework_status, teacher_notes, session_number, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'))`;
+        attendance_time, homework_status, teacher_notes, session_number, late_minutes, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'))`;
     const updateAttendanceSql = `UPDATE attendance_records
        SET center_id = ?,
            status = ?,
            attendance_time = ?,
            homework_status = ?,
-           teacher_notes = ?,
+           teacher_notes = COALESCE(?, teacher_notes),
            session_number = COALESCE(?, session_number),
+           late_minutes = ?,
            updated_at = datetime('now', 'localtime')
        WHERE student_id = ? AND lesson_date = ? AND group_id = ?`;
 
@@ -4246,7 +4727,7 @@ export async function bulkImportAttendanceRecords(
     const resolveGroupByNames = async (
       groupNameRaw?: string | null,
       centerNameRaw?: string | null
-    ): Promise<{ id: number; center_id: number; stage: string; grade: string } | null> => {
+    ): Promise<CachedGroupInfo | null> => {
       const cleanGroup = (groupNameRaw || '').trim();
       const cleanCenter = (centerNameRaw || '').trim();
       const normGroup = normalizeArabicLookupKey(cleanGroup);
@@ -4276,7 +4757,14 @@ export async function bulkImportAttendanceRecords(
           'مجموعة مستوردة من سجل الحضور Excel',
         ]);
         const newGroupId = Number(res.lastInsertRowId || 0);
-        const gObj = { id: newGroupId, center_id: targetCenterId, stage: stageVal, grade: gradeVal };
+        const gObj: CachedGroupInfo = {
+          id: newGroupId,
+          center_id: targetCenterId,
+          stage: stageVal,
+          grade: gradeVal,
+          start_time: '16:00',
+          day_schedules: null,
+        };
         groupById.set(newGroupId, gObj);
         groupByCenterAndName.set(`${targetCenterId}|${normGroup}`, gObj);
         if (!groupByNameOnly.has(normGroup)) groupByNameOnly.set(normGroup, gObj);
@@ -4288,7 +4776,7 @@ export async function bulkImportAttendanceRecords(
       return null;
     };
 
-    const ensureDefaultGroup = async (): Promise<{ id: number; center_id: number; stage: string; grade: string }> => {
+    const ensureDefaultGroup = async (): Promise<CachedGroupInfo> => {
       if (fallbackGroup) return fallbackGroup;
       const cId = await ensureCenterByName('');
       const res = await tx.run(insertGroupSql, [
@@ -4304,6 +4792,8 @@ export async function bulkImportAttendanceRecords(
         center_id: cId,
         stage: 'الثانوية',
         grade: 'الصف الأول الثانوي',
+        start_time: '16:00',
+        day_schedules: null,
       };
       groupById.set(fallbackGroup.id, fallbackGroup);
       groupByCenterAndName.set(`${cId}|${DEFAULT_GROUP_NORM}`, fallbackGroup);
@@ -4407,6 +4897,8 @@ export async function bulkImportAttendanceRecords(
         row.session_number && Number.isFinite(Number(row.session_number)) && Number(row.session_number) > 0
           ? Math.floor(Number(row.session_number))
           : null;
+      const scheduledStart = resolveGroupStartTimeForDate(finalGroup, lessonDateClean);
+      const lateMinutesVal = calculateStudentLateMinutes(timeClean, scheduledStart, statusVal);
 
       const key = `${matchedStudent.id}|${lessonDateClean}|${finalGroup.id}`;
       if (existingAttendanceKeys.has(key)) {
@@ -4421,12 +4913,23 @@ export async function bulkImportAttendanceRecords(
           hwVal,
           notesClean,
           sessionNumVal,
+          lateMinutesVal,
           matchedStudent.id,
           lessonDateClean,
           finalGroup.id,
         ]);
         updatedCount++;
       } else {
+        let insertNotes = notesClean;
+        if (statusVal === 'present' && !insertNotes) {
+          const grpSubjRow = await tx.queryOne<{ subject?: string | null }>(
+            'SELECT subject FROM educational_groups WHERE id = ?',
+            [finalGroup.id]
+          );
+          insertNotes = composeAttendanceNotes(DEFAULT_ATTENDANCE_FLAGS, {
+            includeRecitation: canShowWordRecitation(grpSubjRow?.subject),
+          });
+        }
         await tx.run(insertAttendanceSql, [
           matchedStudent.id,
           finalGroup.id,
@@ -4435,8 +4938,9 @@ export async function bulkImportAttendanceRecords(
           statusVal,
           timeClean,
           hwVal,
-          notesClean,
+          insertNotes,
           sessionNumVal,
+          lateMinutesVal,
         ]);
         existingAttendanceKeys.add(key);
         insertedCount++;
@@ -4599,14 +5103,44 @@ export async function getComprehensiveStudentReport(
 
   const teacher = await getTeacherSettings();
 
-  // 1. Attendance records for month (with attended group name)
-  const attendance = await dbQuery<AttendanceRecord>(
-    `SELECT ar.*, COALESCE(g.name, '') AS group_name
+  // 1. Attendance records for month (with attended group name and fallback lateness for legacy pre-v5 rows)
+  const rawAttendance = await dbQuery<
+    AttendanceRecord & {
+      group_start_time?: string | null;
+      group_day_schedules?: string | null;
+    }
+  >(
+    `SELECT ar.*,
+            COALESCE(g.name, '') AS group_name,
+            g.start_time AS group_start_time,
+            g.day_schedules AS group_day_schedules
      FROM attendance_records ar
      LEFT JOIN educational_groups g ON ar.group_id = g.id
      WHERE ar.student_id = ? AND ar.lesson_date LIKE ?
      ORDER BY ar.lesson_date ASC, ar.id ASC`,
     [studentId, `${monthStr}%`]
+  );
+  const attendance: AttendanceRecord[] = rawAttendance.map(
+    ({ group_start_time, group_day_schedules, ...row }) => {
+      const hasStoredLate =
+        row.late_minutes !== null &&
+        row.late_minutes !== undefined &&
+        Number.isFinite(Number(row.late_minutes));
+      const resolvedLate = hasStoredLate
+        ? Math.max(0, Math.round(Number(row.late_minutes)))
+        : calculateStudentLateMinutes(
+            row.attendance_time,
+            resolveGroupStartTimeForDate(
+              { start_time: group_start_time, day_schedules: group_day_schedules },
+              row.lesson_date
+            ),
+            row.status
+          );
+      return {
+        ...row,
+        late_minutes: resolvedLate,
+      };
+    }
   );
 
   const presentDays = attendance.filter((a) => a.status === 'present');
@@ -4823,18 +5357,6 @@ export function openWhatsAppDeepLink(
   if (effectiveSender && !effectiveSender.isAdmin) {
     const signedText = applySenderDepartmentSignature(text, effectiveSender);
     return openWhatsAppDirect(phone, signedText, targetWindowName);
-  }
-
-  if (!options?.skipDepartmentPicker && cachedStaffMembers.length > 0) {
-    const pickerHandler = getWhatsAppPickerHandler();
-    if (pickerHandler) {
-      pickerHandler({
-        phone,
-        message: text,
-        targetWindowName,
-      });
-      return null;
-    }
   }
 
   return openWhatsAppDirect(phone, text, targetWindowName);

@@ -81,7 +81,14 @@ import {
   MESSAGE_TEMPLATE_DEFINITIONS,
   MessageTemplateKey,
   getTemplateOrDefault,
+  normalizeAttendanceTemplate,
 } from '../constants/messageTemplates';
+import { canShowWordRecitation } from '../constants/subjects';
+import {
+  formatAttendanceDetailsForWhatsApp,
+  formatAttendanceNotesLinesForWhatsApp,
+  getHomeworkLabel,
+} from '../constants/attendanceNotes';
 
 const CUSTOM_TEMPLATE_VARIABLES = [
   { code: '{STUDENT_NAME}', label: 'اسم الطالب' },
@@ -320,7 +327,9 @@ export const WhatsAppCenterView: React.FC<WhatsAppCenterViewProps> = ({
       setSelectedGroupId(gList[0].id);
       setBroadcastGroupId(gList[0].id);
     }
-    if (cList.length > 0 && !broadcastCenterId) {
+    if (cList.length === 1) {
+      setBroadcastCenterId(cList[0].id);
+    } else if (cList.length > 0 && !broadcastCenterId) {
       setBroadcastCenterId(cList[0].id);
     }
   };
@@ -375,7 +384,7 @@ export const WhatsAppCenterView: React.FC<WhatsAppCenterViewProps> = ({
       return;
     }
 
-    const template = targetType === 'present' ? attTemplate : absTemplate;
+    const template = targetType === 'present' ? normalizeAttendanceTemplate(attTemplate) : absTemplate;
 
     const queue = withPhone.map((item) => {
       const st = item.student;
@@ -383,6 +392,13 @@ export const WhatsAppCenterView: React.FC<WhatsAppCenterViewProps> = ({
       const tName = cnt?.teacher_name || teacher.teacher_name;
       const tPhone = cnt?.teacher_phone || teacher.phone;
       const studentSubject = grp?.subject || st.group_subject || st.subject || teacher.subject_name;
+      const hwLabel = getHomeworkLabel(rec?.homework_status);
+      const includeRecitation = canShowWordRecitation(grp?.subject, st.group_subject);
+      const attendanceDetails = formatAttendanceDetailsForWhatsApp({
+        homeworkLabel: hwLabel,
+        notes: rec?.teacher_notes,
+        includeRecitation,
+      });
       const msg = prepareWhatsAppMessage(
         template,
         {
@@ -394,8 +410,12 @@ export const WhatsAppCenterView: React.FC<WhatsAppCenterViewProps> = ({
           ATTENDANCE_TIME: rec?.attendance_time
             ? sanitizeToEnglishTime(rec.attendance_time)
             : formatEnglishTime(new Date()),
-          HOMEWORK_STATUS: rec?.homework_status === 'completed' ? 'تم بالكامل' : 'غير مكتمل',
-          TEACHER_NOTES: rec?.teacher_notes || 'لا توجد ملاحظات',
+          ATTENDANCE_DETAILS: attendanceDetails,
+          HOMEWORK_STATUS: hwLabel,
+          TEACHER_NOTES:
+            targetType === 'present'
+              ? formatAttendanceNotesLinesForWhatsApp(rec?.teacher_notes, { includeRecitation })
+              : rec?.teacher_notes || 'لا توجد ملاحظات',
           TEACHER_NAME: tName,
           TEACHER_PHONE: tPhone,
         },
@@ -1167,8 +1187,17 @@ export const WhatsAppCenterView: React.FC<WhatsAppCenterViewProps> = ({
                         const tName = cnt?.teacher_name || teacher.teacher_name;
                         const tPhone = cnt?.teacher_phone || teacher.phone;
                         const studentSubject = grp?.subject || st.group_subject || st.subject || teacher.subject_name;
+                        const hwLabel = getHomeworkLabel(rec?.homework_status);
+                        const includeRecitation = canShowWordRecitation(grp?.subject, st.group_subject);
+                        const attendanceDetails = formatAttendanceDetailsForWhatsApp({
+                          homeworkLabel: hwLabel,
+                          notes: rec?.teacher_notes,
+                          includeRecitation,
+                        });
+                        const normalizedTpl =
+                          tpl === attTemplate ? normalizeAttendanceTemplate(tpl) : tpl;
                         const msg = prepareWhatsAppMessage(
-                          tpl,
+                          normalizedTpl,
                           {
                             STUDENT_NAME: st.full_name,
                             GROUP_NAME: grp?.name || st.group_name || '',
@@ -1178,8 +1207,14 @@ export const WhatsAppCenterView: React.FC<WhatsAppCenterViewProps> = ({
                             ATTENDANCE_TIME: rec?.attendance_time
                               ? sanitizeToEnglishTime(rec.attendance_time)
                               : formatEnglishTime(new Date()),
-                            HOMEWORK_STATUS: rec?.homework_status === 'completed' ? 'تم بالكامل' : 'غير مكتمل',
-                            TEACHER_NOTES: rec?.teacher_notes || 'لا توجد ملاحظات',
+                            ATTENDANCE_DETAILS: attendanceDetails,
+                            HOMEWORK_STATUS: hwLabel,
+                            TEACHER_NOTES:
+                              tpl === attTemplate
+                                ? formatAttendanceNotesLinesForWhatsApp(rec?.teacher_notes, {
+                                    includeRecitation,
+                                  })
+                                : rec?.teacher_notes || 'لا توجد ملاحظات',
                             TEACHER_NAME: tName,
                             TEACHER_PHONE: tPhone,
                           },

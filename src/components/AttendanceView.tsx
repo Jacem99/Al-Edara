@@ -25,6 +25,8 @@ import {
   Upload,
   ExternalLink,
   BookOpen,
+  BookMarked,
+  Eye,
 } from 'lucide-react';
 import {
   EducationalCenter,
@@ -72,8 +74,31 @@ import { QuickPaymentModal } from './QuickPaymentModal';
 import { CameraBarcodeScannerModal } from './common/CameraBarcodeScannerModal';
 import { WhatsAppBulkDispatcherModal, DispatchQueueItem } from './common/WhatsAppBulkDispatcherModal';
 import { sound } from '../services/soundService';
-import { getTemplateOrDefault } from '../constants/messageTemplates';
-import { canShowWordRecitation } from '../constants/subjects';
+import {
+  getTemplateOrDefault,
+  normalizeAttendanceTemplate,
+} from '../constants/messageTemplates';
+import { canShowWordRecitation, isEnglishSubject } from '../constants/subjects';
+import {
+  DEFAULT_ATTENDANCE_FLAGS,
+  EXCELLENCE_NOTE,
+  FOCUS_COMPLETE_NOTE,
+  FOCUS_LOW_NOTE,
+  HOMEWORK_MENU_OPTIONS,
+  PREP_NONE_NOTE,
+  PREP_STUDIED_NOTE,
+  TOOLS_COMPLETE_NOTE,
+  TOOLS_MISSING_NOTE,
+  UNPREPARED_NOTE,
+  WORD_RECITATION_MENU_OPTIONS,
+  composeAttendanceNotes,
+  formatAttendanceDetailsForWhatsApp,
+  formatAttendanceNotesLinesForWhatsApp,
+  getHomeworkLabel,
+  parseAttendanceFlagState,
+  type HomeworkStatus,
+  type WordRecitationStatus,
+} from '../constants/attendanceNotes';
 import { ModernSelect } from './common/ModernSelect';
 import {
   ExportMonthSelectionModal,
@@ -120,10 +145,10 @@ function normalizeExcelDateCell(val: unknown): string {
 }
 
 const HOMEWORK_LABELS: Record<string, string> = {
-  completed: 'تم بالكامل',
+  completed: 'تم إنجازه بالكامل',
   partial: 'أداء جزئي',
-  not_completed: 'لم يقم به',
-  none: 'لا يوجد',
+  not_completed: 'لم يؤدي واجبه',
+  none: 'لم يكن هناك واجب',
 };
 
 function parseAttendanceStatus(raw: string): 'present' | 'absent' {
@@ -153,50 +178,6 @@ function getAttendanceMonthKey(lessonDate?: string | null): string {
   const clean = (lessonDate || '').trim();
   if (/^\d{4}-\d{2}/.test(clean)) return clean.slice(0, 7);
   return UNDATED_MONTH_KEY;
-}
-
-const DEFAULT_NO_RECITATION_NOTE = 'لم يكن هناك تسميع للحصة';
-const WORD_RECITATION_OPTIONS = [
-  {
-    id: 'completed',
-    label: 'أتم التسميع',
-    noteText: 'تسميع الكلمات: أتم التسميع',
-    badgeClass:
-      'bg-emerald-50 hover:bg-emerald-100 border-emerald-200 text-emerald-900 dark:bg-emerald-950/50 dark:hover:bg-emerald-900/60 dark:border-emerald-800 dark:text-emerald-200',
-    dotClass: 'bg-emerald-600',
-  },
-  {
-    id: 'partial',
-    label: 'تسميع مقصر',
-    noteText: 'تسميع الكلمات: تسميع مقصر',
-    badgeClass:
-      'bg-amber-50 hover:bg-amber-100 border-amber-200 text-amber-900 dark:bg-amber-950/50 dark:hover:bg-amber-900/60 dark:border-amber-800 dark:text-amber-200',
-    dotClass: 'bg-amber-600',
-  },
-  {
-    id: 'not_memorized',
-    label: 'لم يحفظ كلماته',
-    noteText: 'تسميع الكلمات: لم يحفظ كلماته',
-    badgeClass:
-      'bg-red-50 hover:bg-red-100 border-red-200 text-red-900 dark:bg-red-950/50 dark:hover:bg-red-900/60 dark:border-red-800 dark:text-red-200',
-    dotClass: 'bg-red-600',
-  },
-] as const;
-
-function mergeRecitationIntoNotes(
-  existingNotes: string | null | undefined,
-  recitationNote: string
-): string {
-  const cleanedSegments = (existingNotes || '')
-    .split('|')
-    .map((part) => part.trim())
-    .filter(
-      (part) =>
-        part.length > 0 &&
-        part !== DEFAULT_NO_RECITATION_NOTE &&
-        !/^تسميع الكلمات\s*:/.test(part)
-    );
-  return [...cleanedSegments, recitationNote].join(' | ');
 }
 
 interface AttendanceViewProps {
@@ -255,6 +236,17 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
   const [customTime, setCustomTime] = useState('');
   const [homeworkStatus, setHomeworkStatus] = useState<'completed' | 'not_completed' | 'partial' | 'none'>('completed');
   const [teacherNotes, setTeacherNotes] = useState('');
+
+  // Session-level toggles (تحضير / واجب / تسميع) keyed by `${activeGroupId}|${lessonDate}`
+  const [sessionControlsMap, setSessionControlsMap] = useState<
+    Record<string, { prep: boolean; homework: boolean; recitation: boolean }>
+  >({});
+
+  // Homework selection menu modal (تم إنجازه بالكامل / أداء جزئي / لم يؤدي واجبه)
+  const [homeworkModalItem, setHomeworkModalItem] = useState<{
+    student: Student;
+    record: AttendanceRecord | null;
+  } | null>(null);
 
   // Word recitation (تسميع الكلمات) selection menu modal
   const [recitationModalItem, setRecitationModalItem] = useState<{
@@ -350,17 +342,120 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
         setSelectedGroupId(initialGroupId);
         const match = gList.find((g) => g.id === initialGroupId);
         if (match) setSelectedCenterId(match.center_id);
-      } else if (gList.length > 0) {
-        setSelectedGroupId(gList[0].id);
-        setSelectedCenterId(gList[0].center_id);
+      } else {
+        if (cList.length === 1) {
+          setSelectedCenterId(cList[0].id);
+        } else {
+          setSelectedCenterId('');
+        }
+        if (gList.length > 0) {
+          setSelectedGroupId(gList[0].id);
+        }
       }
     })();
   }, [initialGroupId]);
 
   const activeGroupId = Number(selectedGroupId);
   const activeGroupObj = groups.find((g) => g.id === activeGroupId);
-  const activeCenterId = Number(selectedCenterId || activeGroupObj?.center_id || 1);
+  const activeCenterId = Number(activeGroupObj?.center_id || selectedCenterId || 1);
   const weekRange = getWeekDateRange(lessonDate);
+  const isGroupEnglish = isEnglishSubject(activeGroupObj?.subject);
+  const sessionKey = `${activeGroupId || 0}|${lessonDate}`;
+  const sessionControls = sessionControlsMap[sessionKey] || {
+    prep: false,
+    homework: false,
+    recitation: false,
+  };
+  const toggleSessionControl = async (key: 'prep' | 'homework' | 'recitation') => {
+    const isCurrentlyOn = sessionControlsMap[sessionKey]?.[key] ?? false;
+    if (key === 'homework' && isCurrentlyOn) {
+      setHomeworkModalItem(null);
+    }
+    setSessionControlsMap((prev) => {
+      const current = prev[sessionKey] || { prep: false, homework: false, recitation: false };
+      return {
+        ...prev,
+        [sessionKey]: {
+          ...current,
+          [key]: !current[key],
+        },
+      };
+    });
+
+    // When turning OFF تحضير or واجب, reset all present students in this session to default values
+    if (isCurrentlyOn && (key === 'prep' || key === 'homework') && activeGroupId) {
+      const presentItems = studentsWithRecords.filter(
+        (item) => item.record && item.record.status === 'present'
+      );
+      if (presentItems.length > 0) {
+        const updates = presentItems.map((item) => {
+          const { student, record } = item;
+          const currentRec = record!;
+          const includeRecitation = canShowWordRecitation(
+            activeGroupObj?.subject,
+            student.group_subject
+          );
+          const currentState = parseAttendanceFlagState(currentRec.teacher_notes);
+          const nextHw: HomeworkStatus =
+            key === 'homework' ? 'none' : currentRec.homework_status || 'none';
+          const nextState = {
+            ...currentState,
+            prepStatus: key === 'prep' ? ('none' as const) : currentState.prepStatus,
+            unprepared: key === 'prep' ? false : currentState.unprepared,
+            homeworkStatus: nextHw,
+          };
+          const nextNotes = composeAttendanceNotes(nextState, {
+            includeRecitation,
+            homeworkStatus: nextHw,
+            alwaysIncludeRecitationDefault: true,
+          });
+          return {
+            student,
+            record: currentRec,
+            nextHw,
+            nextNotes,
+          };
+        });
+
+        // Optimistically update local list immediately
+        const updateByStudentId = new Map(updates.map((u) => [u.student.id, u]));
+        setStudentsWithRecords((prev) =>
+          prev.map((item) => {
+            const u = updateByStudentId.get(item.student.id);
+            if (!u || !item.record) return item;
+            return {
+              ...item,
+              record: {
+                ...item.record,
+                homework_status: u.nextHw,
+                teacher_notes: u.nextNotes,
+              },
+            };
+          })
+        );
+
+        try {
+          for (const u of updates) {
+            await recordSingleAttendance({
+              student_id: u.student.id,
+              group_id: activeGroupId,
+              center_id: activeCenterId,
+              lesson_date: lessonDate,
+              status: u.record.status,
+              attendance_time: u.record.attendance_time,
+              homework_status: u.nextHw,
+              teacher_notes: u.nextNotes,
+              session_number: u.record.session_number ?? null,
+            });
+          }
+          await loadAttendance(true);
+        } catch (err) {
+          console.error('Error resetting attendance flags:', err);
+          showToast('تعذر تحديث بعض سجلات الطلاب بالقيمة الافتراضية', 'error');
+        }
+      }
+    }
+  };
 
   // Load attendance data (supports silent refresh so cards do not flash/disappear during check-in)
   const loadAttendance = async (silent = false) => {
@@ -459,19 +554,48 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
     let resolvedNotes = notesOverride;
     let resolvedSessionNumber = sessionNumOverride ?? null;
 
+    let resolvedHomeworkStatus: HomeworkStatus =
+      hwOverride ||
+      (status === 'absent'
+        ? 'not_completed'
+        : existingRec?.status === 'present' && existingRec.homework_status
+        ? existingRec.homework_status
+        : sessionControls.homework
+        ? 'completed'
+        : 'none');
+
     if (status === 'present') {
+      const includeRecitation = canShowWordRecitation(activeGroupObj?.subject, student.group_subject);
+      const defaultPrepStatus = sessionControls.prep ? 'studied' : 'none';
+      const defaultRecitationStatus: WordRecitationStatus =
+        includeRecitation && sessionControls.recitation ? 'completed' : 'none';
+      const buildDefaultNotes = () =>
+        composeAttendanceNotes(
+          {
+            ...DEFAULT_ATTENDANCE_FLAGS,
+            prepStatus: defaultPrepStatus,
+            unprepared: false,
+            homeworkStatus: resolvedHomeworkStatus,
+            recitation: defaultRecitationStatus,
+            customSegments: isCrossGroup
+              ? [`حضور تعويض من مجموعة: ${student.group_name || 'أخرى'}`]
+              : [],
+          },
+          {
+            includeRecitation,
+            homeworkStatus: resolvedHomeworkStatus,
+            alwaysIncludeRecitationDefault: true,
+          }
+        );
+
       if (resolvedNotes === undefined) {
         if (existingRec?.status === 'present' && existingRec.teacher_notes?.trim()) {
           resolvedNotes = existingRec.teacher_notes;
-        } else if (isCrossGroup) {
-          resolvedNotes = `حضور تعويض من مجموعة: ${student.group_name || 'أخرى'} | ${DEFAULT_NO_RECITATION_NOTE}`;
         } else {
-          resolvedNotes = DEFAULT_NO_RECITATION_NOTE;
+          resolvedNotes = buildDefaultNotes();
         }
       } else if (!resolvedNotes.trim()) {
-        resolvedNotes = isCrossGroup
-          ? `حضور تعويض من مجموعة: ${student.group_name || 'أخرى'} | ${DEFAULT_NO_RECITATION_NOTE}`
-          : DEFAULT_NO_RECITATION_NOTE;
+        resolvedNotes = buildDefaultNotes();
       }
     }
 
@@ -492,7 +616,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
         lesson_date: lessonDate,
         status,
         attendance_time: timeOverride,
-        homework_status: hwOverride || (status === 'absent' ? 'not_completed' : 'completed'),
+        homework_status: resolvedHomeworkStatus,
         teacher_notes: resolvedNotes,
         session_number: resolvedSessionNumber,
       });
@@ -521,10 +645,120 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
     }
   };
 
-  // Record word recitation status (أتم التسميع / تسميع مقصر / لم يحفظ كلماته / لم يكن هناك تسميع للحصة) inside attendance notes
+  // Toggle note-only attendance behavior buttons (الأدوات / التركيز / التميز / التحضير) without sending WhatsApp
+  const handleToggleAttendanceFlag = async (
+    item: { student: Student; record: AttendanceRecord | null },
+    flag: 'missingTools' | 'lowFocus' | 'excellence' | 'unprepared'
+  ) => {
+    const { student, record } = item;
+    const isCrossGroup = student.group_id !== activeGroupId;
+    const includeRecitation = canShowWordRecitation(activeGroupObj?.subject, student.group_subject);
+    const currentState = parseAttendanceFlagState(record?.teacher_notes);
+    if (!record?.teacher_notes && isCrossGroup) {
+      currentState.customSegments = [`حضور تعويض من مجموعة: ${student.group_name || 'أخرى'}`];
+    }
+
+    const effectiveHw: HomeworkStatus =
+      record?.homework_status || (sessionControls.homework ? 'completed' : 'none');
+
+    let nextState = { ...currentState, homeworkStatus: effectiveHw };
+    let nextToastMsg = '';
+
+    if (flag === 'unprepared') {
+      const currentlyUnprepared =
+        currentState.prepStatus === 'unprepared' || currentState.unprepared;
+      const nextPrep = currentlyUnprepared
+        ? sessionControls.prep
+          ? 'studied'
+          : 'none'
+        : 'unprepared';
+      nextState = {
+        ...nextState,
+        prepStatus: nextPrep,
+        unprepared: nextPrep === 'unprepared',
+      };
+      nextToastMsg =
+        nextPrep === 'unprepared'
+          ? `التحضير: ${UNPREPARED_NOTE}`
+          : nextPrep === 'studied'
+          ? `التحضير: ${PREP_STUDIED_NOTE}`
+          : `التحضير: ${PREP_NONE_NOTE}`;
+    } else {
+      const nextValue = !currentState[flag];
+      nextState = { ...nextState, [flag]: nextValue };
+      const toastMessageMap: Record<'missingTools' | 'lowFocus' | 'excellence', string> = {
+        missingTools: nextValue
+          ? `تم تسجيل: ${TOOLS_MISSING_NOTE}`
+          : `تم تسجيل: ${TOOLS_COMPLETE_NOTE}`,
+        lowFocus: nextValue
+          ? `تم تسجيل: ${FOCUS_LOW_NOTE}`
+          : `تم تسجيل: ${FOCUS_COMPLETE_NOTE}`,
+        excellence: nextValue
+          ? `تم تسجيل: ${EXCELLENCE_NOTE}`
+          : `تمت إزالة ملاحظة التميز للطالب "${student.full_name}"`,
+      };
+      nextToastMsg = toastMessageMap[flag];
+    }
+
+    const nextNotes = composeAttendanceNotes(nextState, {
+      includeRecitation,
+      homeworkStatus: effectiveHw,
+      alwaysIncludeRecitationDefault: true,
+    });
+
+    await handleMark(
+      student,
+      record?.status || 'present',
+      record?.attendance_time,
+      effectiveHw,
+      nextNotes,
+      record?.session_number ?? null
+    );
+    showToast(nextToastMsg, 'success');
+  };
+
+  // Record homework status from student homework picker modal (no WhatsApp sent directly)
+  const handleSelectHomeworkStatus = async (
+    item: { student: Student; record: AttendanceRecord | null },
+    hwStatus: Exclude<HomeworkStatus, 'none'>,
+    choiceLabel: string
+  ) => {
+    const { student, record } = item;
+    const isCrossGroup = student.group_id !== activeGroupId;
+    const includeRecitation = canShowWordRecitation(activeGroupObj?.subject, student.group_subject);
+    const currentState = parseAttendanceFlagState(record?.teacher_notes);
+    if (!record?.teacher_notes && isCrossGroup) {
+      currentState.customSegments = [`حضور تعويض من مجموعة: ${student.group_name || 'أخرى'}`];
+    }
+    if (!record?.teacher_notes && sessionControls.prep) {
+      currentState.prepStatus = 'studied';
+      currentState.unprepared = false;
+    }
+    const mergedNotes = composeAttendanceNotes(
+      { ...currentState, homeworkStatus: hwStatus },
+      {
+        includeRecitation,
+        homeworkStatus: hwStatus,
+        alwaysIncludeRecitationDefault: true,
+      }
+    );
+    setHomeworkModalItem(null);
+
+    await handleMark(
+      student,
+      record?.status || 'present',
+      record?.attendance_time,
+      hwStatus,
+      mergedNotes,
+      record?.session_number ?? null
+    );
+    showToast(`الواجب: ${choiceLabel} — تم الحفظ للطالب "${student.full_name}"`, 'success');
+  };
+
+  // Record word recitation status inside attendance notes (no WhatsApp sent directly)
   const handleSelectWordRecitation = async (
     item: { student: Student; record: AttendanceRecord | null },
-    recitationNoteText: string,
+    recitationId: WordRecitationStatus,
     choiceLabel: string
   ) => {
     const { student, record } = item;
@@ -533,22 +767,35 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       return;
     }
     const isCrossGroup = student.group_id !== activeGroupId;
-    let baseNotes = record?.teacher_notes || '';
-    if (!baseNotes && isCrossGroup) {
-      baseNotes = `حضور تعويض من مجموعة: ${student.group_name || 'أخرى'}`;
+    const currentState = parseAttendanceFlagState(record?.teacher_notes);
+    if (!record?.teacher_notes && isCrossGroup) {
+      currentState.customSegments = [`حضور تعويض من مجموعة: ${student.group_name || 'أخرى'}`];
     }
-    const mergedNotes = mergeRecitationIntoNotes(baseNotes, recitationNoteText);
+    if (!record?.teacher_notes && sessionControls.prep) {
+      currentState.prepStatus = 'studied';
+      currentState.unprepared = false;
+    }
+    const effectiveHw: HomeworkStatus =
+      record?.homework_status || (sessionControls.homework ? 'completed' : 'none');
+    const mergedNotes = composeAttendanceNotes(
+      { ...currentState, recitation: recitationId, homeworkStatus: effectiveHw },
+      {
+        includeRecitation: true,
+        homeworkStatus: effectiveHw,
+        alwaysIncludeRecitationDefault: true,
+      }
+    );
     setRecitationModalItem(null);
 
     await handleMark(
       student,
       record?.status || 'present',
       record?.attendance_time,
-      record?.homework_status || 'completed',
+      effectiveHw,
       mergedNotes,
       record?.session_number ?? null
     );
-    showToast(`تم تسجيل "${choiceLabel}" في ملاحظات الطالب "${student.full_name}"`, 'success');
+    showToast(`التسميع: ${choiceLabel} — تم الحفظ للطالب "${student.full_name}"`, 'success');
   };
 
   // Record specific missing weekly session absence (الحصة الأولى / الثانية / الثالثة)
@@ -754,14 +1001,32 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       onConfirm: async () => {
         setConfirmDialog(null);
         for (const item of unmarked) {
+          const includeRecitation = canShowWordRecitation(
+            activeGroupObj?.subject,
+            item.student.group_subject
+          );
+          const defaultHw: HomeworkStatus = sessionControls.homework ? 'completed' : 'none';
           await recordSingleAttendance({
             student_id: item.student.id,
             group_id: activeGroupId,
             center_id: activeCenterId,
             lesson_date: lessonDate,
             status: 'present',
-            homework_status: 'completed',
-            teacher_notes: DEFAULT_NO_RECITATION_NOTE,
+            homework_status: defaultHw,
+            teacher_notes: composeAttendanceNotes(
+              {
+                ...DEFAULT_ATTENDANCE_FLAGS,
+                prepStatus: sessionControls.prep ? 'studied' : 'none',
+                homeworkStatus: defaultHw,
+                recitation:
+                  includeRecitation && sessionControls.recitation ? 'completed' : 'none',
+              },
+              {
+                includeRecitation,
+                homeworkStatus: defaultHw,
+                alwaysIncludeRecitationDefault: true,
+              }
+            ),
           });
         }
         sound.playEvent('attendance');
@@ -785,20 +1050,23 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       ? getTemplateOrDefault(teacher, 'whatsapp_attendance_template')
       : getTemplateOrDefault(teacher, 'whatsapp_absence_template');
 
-    const hwLabel =
-      record?.homework_status === 'completed'
-        ? 'تم إنجازه بالكامل'
-        : record?.homework_status === 'partial'
-        ? 'تم إنجاز جزء من الواجب'
-        : 'لم يقم بعمل الواجب المطلوب';
+    const hwLabel = getHomeworkLabel(record?.homework_status);
 
     const teacherName = currentCenter?.teacher_name || teacher.teacher_name;
     const teacherPhone = currentCenter?.teacher_phone || teacher.phone;
     const studentSubject = currentGroup?.subject || student.group_subject || student.subject || teacher.subject_name;
 
+    const includeRecitation = canShowWordRecitation(currentGroup?.subject, student.group_subject);
+    const attendanceDetails = formatAttendanceDetailsForWhatsApp({
+      homeworkLabel: hwLabel,
+      notes: record?.teacher_notes,
+      includeRecitation,
+    });
     const sessionNote =
       record?.session_number && record.status === 'absent'
         ? `غياب ${getSessionOrdinalLabel(record.session_number)}${record.teacher_notes && !record.teacher_notes.includes('الحصة') ? ` - ${record.teacher_notes}` : ''}`
+        : isPresent
+        ? formatAttendanceNotesLinesForWhatsApp(record?.teacher_notes, { includeRecitation })
         : record?.teacher_notes || 'لا توجد ملاحظات إضافية';
 
     const msg = prepareWhatsAppMessage(template, {
@@ -808,21 +1076,24 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       SUBJECT_NAME: studentSubject,
       DATE: lessonDate,
       ATTENDANCE_TIME: record?.attendance_time ? sanitizeToEnglishTime(record.attendance_time) : formatEnglishTime(new Date()),
+      ATTENDANCE_DETAILS: attendanceDetails,
       HOMEWORK_STATUS: hwLabel,
       TEACHER_NOTES: sessionNote,
       TEACHER_NAME: teacherName,
       TEACHER_PHONE: teacherPhone,
     });
 
-    await logWhatsAppMessage({
+    openWhatsAppDeepLinkSafe(student.parent_whatsapp, msg, '_blank', {
+      skipDepartmentPicker: true,
+    });
+
+    void logWhatsAppMessage({
       recipient_name: student.full_name,
       phone_number: student.parent_whatsapp,
       message_type: isPresent ? 'attendance' : 'absence',
       message_content: msg,
       status: 'opened_in_whatsapp',
-    });
-
-    openWhatsAppDeepLinkSafe(student.parent_whatsapp, msg);
+    }).catch(() => {});
   };
 
   // SEND ALL TODAY PRESENT OR ALL TODAY ABSENT IN BULK (supports auto mode for current group + manual mode for all/selected groups)
@@ -835,24 +1106,25 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
     );
 
     const template = targetType === 'present'
-      ? teacher.whatsapp_attendance_template
-      : teacher.whatsapp_absence_template;
+      ? normalizeAttendanceTemplate(teacher.whatsapp_attendance_template)
+      : getTemplateOrDefault(teacher, 'whatsapp_absence_template');
 
     const currentGroup = activeGroupObj;
     const currentCenter = centers.find((c) => c.id === currentGroup?.center_id);
 
     const items: DispatchQueueItem[] = targetStudents.map((item) => {
       const { student, record } = item;
-      const hwLabel =
-        record?.homework_status === 'completed'
-          ? 'تم إنجازه بالكامل'
-          : record?.homework_status === 'partial'
-          ? 'تم إنجاز جزء من الواجب'
-          : 'لم يقم بعمل الواجب المطلوب';
+      const hwLabel = getHomeworkLabel(record?.homework_status);
 
       const teacherName = currentCenter?.teacher_name || teacher.teacher_name;
       const teacherPhone = currentCenter?.teacher_phone || teacher.phone;
       const studentSubject = currentGroup?.subject || student.group_subject || student.subject || teacher.subject_name;
+      const includeRecitation = canShowWordRecitation(currentGroup?.subject, student.group_subject);
+      const attendanceDetails = formatAttendanceDetailsForWhatsApp({
+        homeworkLabel: hwLabel,
+        notes: record?.teacher_notes,
+        includeRecitation,
+      });
 
       const msg = prepareWhatsAppMessage(template, {
         STUDENT_NAME: student.full_name,
@@ -861,8 +1133,11 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
         SUBJECT_NAME: studentSubject,
         DATE: lessonDate,
         ATTENDANCE_TIME: record?.attendance_time ? sanitizeToEnglishTime(record.attendance_time) : formatEnglishTime(new Date()),
+        ATTENDANCE_DETAILS: attendanceDetails,
         HOMEWORK_STATUS: hwLabel,
-        TEACHER_NOTES: record?.teacher_notes || 'لا توجد ملاحظات',
+        TEACHER_NOTES: targetType === 'present'
+          ? formatAttendanceNotesLinesForWhatsApp(record?.teacher_notes, { includeRecitation })
+          : record?.teacher_notes || 'لا توجد ملاحظات',
         TEACHER_NAME: teacherName,
         TEACHER_PHONE: teacherPhone,
       });
@@ -904,16 +1179,17 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
         const stGroup = groups.find((g) => g.id === st.group_id);
         const stCenter = centers.find((c) => c.id === (stGroup?.center_id || st.center_id));
 
-        const hwLabel =
-          rec?.homework_status === 'completed'
-            ? 'تم إنجازه بالكامل'
-            : rec?.homework_status === 'partial'
-            ? 'تم إنجاز جزء من الواجب'
-            : 'لم يقم بعمل الواجب المطلوب';
+        const hwLabel = getHomeworkLabel(rec?.homework_status);
 
         const teacherName = stCenter?.teacher_name || teacher.teacher_name;
         const teacherPhone = stCenter?.teacher_phone || teacher.phone;
         const studentSubject = stGroup?.subject || st.group_subject || st.subject || teacher.subject_name;
+        const includeRecitation = canShowWordRecitation(stGroup?.subject, st.group_subject);
+        const attendanceDetails = formatAttendanceDetailsForWhatsApp({
+          homeworkLabel: hwLabel,
+          notes: rec?.teacher_notes,
+          includeRecitation,
+        });
 
         const msg = prepareWhatsAppMessage(template, {
           STUDENT_NAME: st.full_name,
@@ -922,8 +1198,11 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
           SUBJECT_NAME: studentSubject,
           DATE: lessonDate,
           ATTENDANCE_TIME: rec?.attendance_time ? sanitizeToEnglishTime(rec.attendance_time) : formatEnglishTime(new Date()),
+          ATTENDANCE_DETAILS: attendanceDetails,
           HOMEWORK_STATUS: hwLabel,
-          TEACHER_NOTES: rec?.teacher_notes || 'لا توجد ملاحظات',
+          TEACHER_NOTES: targetType === 'present'
+            ? formatAttendanceNotesLinesForWhatsApp(rec?.teacher_notes, { includeRecitation })
+            : rec?.teacher_notes || 'لا توجد ملاحظات',
           TEACHER_NAME: teacherName,
           TEACHER_PHONE: teacherPhone,
         });
@@ -1000,139 +1279,17 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       }
     );
 
-    await logWhatsAppMessage({
+    openWhatsAppDeepLinkSafe(student.parent_whatsapp, msg, '_blank', {
+      skipDepartmentPicker: true,
+    });
+
+    void logWhatsAppMessage({
       recipient_name: student.full_name,
       phone_number: student.parent_whatsapp,
       message_type: 'absence',
       message_content: msg,
       status: 'opened_in_whatsapp',
-    });
-
-    openWhatsAppDeepLinkSafe(student.parent_whatsapp, msg);
-  };
-
-  // Send Excellence Praise WhatsApp message
-  const handleSendExcellenceMessage = async (item: {
-    student: Student;
-    record: AttendanceRecord | null;
-  }) => {
-    const { student, record } = item;
-    const currentGroup = activeGroupObj || groups.find((g) => g.id === student.group_id);
-    const currentCenter = centers.find((c) => c.id === activeCenterId) || centers.find((c) => c.id === student.center_id);
-
-    const template =
-      teacher.whatsapp_excellence_template ||
-      'السلام عليكم ولي أمر الطالب/ة: {STUDENT_NAME}\nيسعدنا إبلاغكم بأن الطالب قد تميز وتألق في حصة اليوم {DATE} بمادة {SUBJECT_NAME} في مجموعة {GROUP_NAME}، وقدم تفاعلاً ومشاركة ممتازة ونموذجية استحق عليها التقدير 🌟👏.\nمع تحيات مستر: {TEACHER_NAME}\n📱 {TEACHER_PHONE}';
-
-    const teacherName = currentCenter?.teacher_name || teacher.teacher_name;
-    const teacherPhone = currentCenter?.teacher_phone || teacher.phone;
-    const studentSubject = currentGroup?.subject || student.group_subject || student.subject || teacher.subject_name;
-
-    const msg = prepareWhatsAppMessage(template, {
-      STUDENT_NAME: student.full_name,
-      GROUP_NAME: currentGroup?.name || '',
-      CENTER_NAME: currentCenter?.name || '',
-      SUBJECT_NAME: studentSubject,
-      DATE: lessonDate,
-      ATTENDANCE_TIME: record?.attendance_time ? sanitizeToEnglishTime(record.attendance_time) : formatEnglishTime(new Date()),
-      TEACHER_NAME: teacherName,
-      TEACHER_PHONE: teacherPhone,
-    });
-
-    await logWhatsAppMessage({
-      recipient_name: student.full_name,
-      phone_number: student.parent_whatsapp,
-      message_type: 'bulk',
-      message_content: msg,
-      status: 'opened_in_whatsapp',
-    });
-
-    openWhatsAppDeepLinkSafe(student.parent_whatsapp, msg);
-  };
-
-  // Send Missing Tools WhatsApp message
-  const handleSendMissingToolsMessage = async (item: {
-    student: Student;
-    record: AttendanceRecord | null;
-  }) => {
-    const { student, record } = item;
-    if (!student.parent_whatsapp || !student.parent_whatsapp.trim()) {
-      showToast('لا يوجد رقم واتساب مسجل لولي أمر هذا الطالب.', 'warning');
-      return;
-    }
-
-    const currentGroup = activeGroupObj || groups.find((g) => g.id === student.group_id);
-    const currentCenter =
-      centers.find((c) => c.id === activeCenterId) ||
-      centers.find((c) => c.id === student.center_id);
-
-    const template = getTemplateOrDefault(teacher, 'whatsapp_missing_tools_template');
-    const teacherName = currentCenter?.teacher_name || teacher.teacher_name;
-    const teacherPhone = currentCenter?.teacher_phone || teacher.phone;
-    const studentSubject =
-      currentGroup?.subject || student.group_subject || student.subject || teacher.subject_name;
-
-    const msg = prepareWhatsAppMessage(template, {
-      STUDENT_NAME: student.full_name,
-      GROUP_NAME: currentGroup?.name || '',
-      CENTER_NAME: currentCenter?.name || '',
-      SUBJECT_NAME: studentSubject,
-      DATE: lessonDate,
-      ATTENDANCE_TIME: record?.attendance_time
-        ? sanitizeToEnglishTime(record.attendance_time)
-        : formatEnglishTime(new Date()),
-      TEACHER_NAME: teacherName,
-      TEACHER_PHONE: teacherPhone,
-    });
-
-    await logWhatsAppMessage({
-      recipient_name: student.full_name,
-      phone_number: student.parent_whatsapp,
-      message_type: 'bulk',
-      message_content: msg,
-      status: 'opened_in_whatsapp',
-    });
-
-    openWhatsAppDeepLinkSafe(student.parent_whatsapp, msg);
-  };
-
-  // Send Complaint WhatsApp message
-  const handleSendComplaintMessage = async (item: {
-    student: Student;
-    record: AttendanceRecord | null;
-  }) => {
-    const { student, record } = item;
-    const currentGroup = activeGroupObj || groups.find((g) => g.id === student.group_id);
-    const currentCenter = centers.find((c) => c.id === activeCenterId) || centers.find((c) => c.id === student.center_id);
-
-    const template =
-      teacher.whatsapp_complaint_template ||
-      'السلام عليكم ولي أمر الطالب/ة: {STUDENT_NAME}\nنحيطكم علماً بأن الطالب لم يكن في كامل تركيزه خلال حصة اليوم {DATE} بمادة {SUBJECT_NAME} في مجموعة {GROUP_NAME}، وحين تم اختباره شفوياً فيما تم شرحه من المستر فشل في الاختبار ولم يتمكن من الإجابة، وقد تم تنبيه الطالب لأكثر من مرة خلال الحصة للتركيز والالتزام. يرجى المتابعة والحرص معه في المنزل.\nمع تحيات مستر: {TEACHER_NAME}\n📱 {TEACHER_PHONE}';
-
-    const teacherName = currentCenter?.teacher_name || teacher.teacher_name;
-    const teacherPhone = currentCenter?.teacher_phone || teacher.phone;
-    const studentSubject = currentGroup?.subject || student.group_subject || student.subject || teacher.subject_name;
-
-    const msg = prepareWhatsAppMessage(template, {
-      STUDENT_NAME: student.full_name,
-      GROUP_NAME: currentGroup?.name || '',
-      CENTER_NAME: currentCenter?.name || '',
-      SUBJECT_NAME: studentSubject,
-      DATE: lessonDate,
-      ATTENDANCE_TIME: record?.attendance_time ? sanitizeToEnglishTime(record.attendance_time) : formatEnglishTime(new Date()),
-      TEACHER_NAME: teacherName,
-      TEACHER_PHONE: teacherPhone,
-    });
-
-    await logWhatsAppMessage({
-      recipient_name: student.full_name,
-      phone_number: student.parent_whatsapp,
-      message_type: 'bulk',
-      message_content: msg,
-      status: 'opened_in_whatsapp',
-    });
-
-    openWhatsAppDeepLinkSafe(student.parent_whatsapp, msg);
+    }).catch(() => {});
   };
 
   // Weekly stats across students in this view
@@ -1661,6 +1818,9 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
 
       const [cList, gList] = await Promise.all([getCenters(), getGroups()]);
       setCenters(cList);
+      if (cList.length === 1) {
+        setSelectedCenterId(cList[0].id);
+      }
       setGroups(gList);
       await loadAttendance(true);
       sound.playEvent('attendance');
@@ -1733,6 +1893,16 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
     const isAbsent = record?.status === 'absent';
     const hasRecord = !!record;
     const weekInfo = weeklyCompensations[student.id];
+    const allowRecitation = canShowWordRecitation(activeGroupObj?.subject, student.group_subject);
+    const flagState = parseAttendanceFlagState(record?.teacher_notes);
+    const noteBtnBase =
+      'flex items-center gap-1 px-2.5 py-1.5 text-[11px] sm:text-xs font-bold rounded-xl whitespace-nowrap border transition active:scale-95';
+    const noteBtnDefault =
+      'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 dark:border-slate-600';
+    const noteBtnActive =
+      'bg-indigo-600 hover:bg-indigo-700 text-white border-indigo-500 shadow-sm';
+    const noteBtnAlertActive =
+      'bg-red-600 hover:bg-red-700 text-white border-red-500 shadow-sm';
 
     return (
       <div
@@ -1798,27 +1968,15 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
 
                   <span
                     className={`font-semibold px-2 py-0.5 rounded ${
-                      record?.homework_status === 'completed'
+                      record?.homework_status === 'none'
+                        ? 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                        : record?.homework_status === 'completed'
                         ? 'bg-teal-50 text-teal-800 dark:bg-teal-950/60 dark:text-teal-300'
-                        : record?.homework_status === 'partial'
-                        ? 'bg-amber-50 text-amber-800'
-                        : 'bg-red-50 text-red-800'
+                        : 'bg-red-50 text-red-800 dark:bg-red-950/60 dark:text-red-300'
                     }`}
                   >
-                    الواجب: {
-                      record?.homework_status === 'completed'
-                        ? 'منجز كامل'
-                        : record?.homework_status === 'partial'
-                        ? 'جزئي'
-                        : 'غير منجز'
-                    }
+                    الواجب: {getHomeworkLabel(record?.homework_status)}
                   </span>
-
-                  {record?.teacher_notes && (
-                    <span className="text-slate-600 dark:text-slate-300 italic bg-slate-100 dark:bg-slate-800 px-2 py-0.5 rounded">
-                      ملاحظة: {record.teacher_notes}
-                    </span>
-                  )}
                 </div>
               )}
 
@@ -1886,7 +2044,12 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
                     setEditingItem(item);
                     setCustomTime(record?.attendance_time ? sanitizeToEnglishTime(record.attendance_time) : formatEnglishTime(new Date()));
                     setHomeworkStatus(record?.homework_status || 'completed');
-                    setTeacherNotes(record?.teacher_notes || DEFAULT_NO_RECITATION_NOTE);
+                    setTeacherNotes(
+                      record?.teacher_notes ||
+                        composeAttendanceNotes(DEFAULT_ATTENDANCE_FLAGS, {
+                          includeRecitation: allowRecitation,
+                        })
+                    );
                   }}
                   title="تعديل وقت الحضور وحالة الواجب والملاحظات"
                   className="p-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
@@ -1918,41 +2081,91 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => handleSendExcellenceMessage(item)}
-                  className="flex items-center gap-1 px-2.5 py-1.5 text-[11px] sm:text-xs font-bold rounded-xl whitespace-nowrap bg-amber-500 hover:bg-amber-600 text-white shadow-xs transition active:scale-95"
-                >
-                  <Sparkles className="w-3.5 h-3.5" />
-                  <span>⭐ تميز</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => handleSendMissingToolsMessage(item)}
-                  className="flex items-center gap-1 px-2.5 py-1.5 text-[11px] sm:text-xs font-bold rounded-xl whitespace-nowrap bg-orange-600 hover:bg-orange-700 text-white shadow-xs transition active:scale-95"
-                  title="إرسال رسالة لولي الأمر بأن الطالب لم يأتِ بأدواته كاملة"
+                  onClick={() => handleToggleAttendanceFlag(item, 'missingTools')}
+                  aria-pressed={flagState.missingTools}
+                  title={flagState.missingTools ? TOOLS_MISSING_NOTE : TOOLS_COMPLETE_NOTE}
+                  className={`${noteBtnBase} ${flagState.missingTools ? noteBtnAlertActive : noteBtnDefault}`}
                 >
                   <Briefcase className="w-3.5 h-3.5" />
-                  <span>نقص أدوات</span>
+                  <span>الأدوات</span>
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => handleSendComplaintMessage(item)}
-                  className="flex items-center gap-1 px-2.5 py-1.5 text-[11px] sm:text-xs font-bold rounded-xl whitespace-nowrap bg-red-600 hover:bg-red-700 text-white shadow-xs transition active:scale-95"
+                  onClick={() => handleToggleAttendanceFlag(item, 'lowFocus')}
+                  aria-pressed={flagState.lowFocus}
+                  title={flagState.lowFocus ? FOCUS_LOW_NOTE : FOCUS_COMPLETE_NOTE}
+                  className={`${noteBtnBase} ${flagState.lowFocus ? noteBtnAlertActive : noteBtnDefault}`}
                 >
-                  <AlertTriangle className="w-3.5 h-3.5" />
-                  <span>⚠️ شكوى</span>
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>التركيز</span>
                 </button>
 
-                {canShowWordRecitation(activeGroupObj?.subject, student.group_subject) && (
+                <button
+                  type="button"
+                  onClick={() => handleToggleAttendanceFlag(item, 'excellence')}
+                  aria-pressed={flagState.excellence}
+                  title={flagState.excellence ? EXCELLENCE_NOTE : 'تسجيل ملاحظة تميز للطالب'}
+                  className={`${noteBtnBase} ${flagState.excellence ? noteBtnActive : noteBtnDefault}`}
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>التميز</span>
+                </button>
+
+                {allowRecitation && (sessionControls.recitation || flagState.recitation !== 'none') && (
                   <button
                     type="button"
                     onClick={() => setRecitationModalItem(item)}
-                    className="flex items-center gap-1 px-2.5 py-1.5 text-[11px] sm:text-xs font-bold rounded-xl whitespace-nowrap bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs transition active:scale-95"
-                    title="تسجيل حالة تسميع الكلمات ضمن ملاحظات الحضور"
+                    aria-pressed={flagState.recitation === 'partial' || flagState.recitation === 'not_memorized'}
+                    title="اختيار حالة التسميع ضمن ملاحظات الحضور"
+                    className={`${noteBtnBase} ${
+                      flagState.recitation === 'partial' || flagState.recitation === 'not_memorized'
+                        ? noteBtnAlertActive
+                        : noteBtnDefault
+                    }`}
                   >
                     <BookOpen className="w-3.5 h-3.5" />
-                    <span>تسميع الكلمات</span>
+                    <span>التسميع</span>
+                  </button>
+                )}
+
+                {sessionControls.homework && (
+                  <button
+                    type="button"
+                    onClick={() => setHomeworkModalItem(item)}
+                    aria-pressed={
+                      record?.homework_status === 'partial' ||
+                      record?.homework_status === 'not_completed'
+                    }
+                    title={`الواجب: ${getHomeworkLabel(record?.homework_status || 'completed')}`}
+                    className={`${noteBtnBase} ${
+                      record?.homework_status === 'partial' ||
+                      record?.homework_status === 'not_completed'
+                        ? noteBtnAlertActive
+                        : noteBtnDefault
+                    }`}
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    <span>الواجب</span>
+                  </button>
+                )}
+
+                {sessionControls.prep && (
+                  <button
+                    type="button"
+                    onClick={() => handleToggleAttendanceFlag(item, 'unprepared')}
+                    aria-pressed={flagState.prepStatus === 'unprepared'}
+                    title={
+                      flagState.prepStatus === 'unprepared'
+                        ? `التحضير: ${UNPREPARED_NOTE}`
+                        : `التحضير: ${PREP_STUDIED_NOTE}`
+                    }
+                    className={`${noteBtnBase} ${
+                      flagState.prepStatus === 'unprepared' ? noteBtnAlertActive : noteBtnDefault
+                    }`}
+                  >
+                    <BookMarked className="w-3.5 h-3.5" />
+                    <span>التحضير</span>
                   </button>
                 )}
               </div>
@@ -2113,23 +2326,40 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
             </label>
             <ModernSelect
               title="اختيار المركز التعليمي (السنتر)"
-              value={String(selectedCenterId)}
+              value={selectedCenterId ? String(selectedCenterId) : ''}
               onChange={(val) => {
-                const cId = Number(val);
+                const cId = val ? Number(val) : '';
                 setSelectedCenterId(cId);
-                const matchingGroups = groups.filter((g) => g.center_id === cId);
+                const matchingGroups = cId
+                  ? groups.filter((g) => g.center_id === cId)
+                  : groups;
                 if (matchingGroups.length > 0) {
-                  setSelectedGroupId(matchingGroups[0].id);
+                  setSelectedGroupId((prev) =>
+                    matchingGroups.some((g) => g.id === Number(prev))
+                      ? prev
+                      : matchingGroups[0].id
+                  );
                 } else {
                   setSelectedGroupId('');
                 }
               }}
               triggerClassName="bg-white dark:bg-slate-800"
-              options={centers.map((c) => ({
-                value: String(c.id),
-                label: c.name,
-                sublabel: c.location || 'سنتر',
-              }))}
+              options={
+                centers.length === 1
+                  ? centers.map((c) => ({
+                      value: String(c.id),
+                      label: c.name,
+                      sublabel: c.location || 'سنتر',
+                    }))
+                  : [
+                      { value: '', label: 'جميع السناتر' },
+                      ...centers.map((c) => ({
+                        value: String(c.id),
+                        label: c.name,
+                        sublabel: c.location || 'سنتر',
+                      })),
+                    ]
+              }
             />
           </div>
 
@@ -2147,10 +2377,59 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
                 .map((g) => ({
                   value: String(g.id),
                   label: `${g.name} - ${g.grade}`,
-                  sublabel: `${g.weekly_days_count || 2} حصص أسبوعياً`,
+                  sublabel: !selectedCenterId
+                    ? `${g.center_name || 'سنتر'} · ${g.weekly_days_count || 2} حصص أسبوعياً`
+                    : `${g.weekly_days_count || 2} حصص أسبوعياً`,
                 }))}
             />
           </div>
+        </div>
+
+        {/* Session Options Toggle Strip: تحضير / واجب / تسميع (English only) */}
+        <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+          <button
+            type="button"
+            aria-pressed={sessionControls.prep}
+            onClick={() => toggleSessionControl('prep')}
+            className={`flex items-center gap-1.5 px-4 py-2 text-xs font-extrabold rounded-xl border transition active:scale-95 ${
+              sessionControls.prep
+                ? 'bg-amber-400 hover:bg-amber-500 text-slate-950 border-amber-500 shadow-sm'
+                : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 dark:border-slate-600'
+            }`}
+          >
+            <BookMarked className="w-4 h-4 shrink-0" />
+            <span>تحضير</span>
+          </button>
+
+          <button
+            type="button"
+            aria-pressed={sessionControls.homework}
+            onClick={() => toggleSessionControl('homework')}
+            className={`flex items-center gap-1.5 px-4 py-2 text-xs font-extrabold rounded-xl border transition active:scale-95 ${
+              sessionControls.homework
+                ? 'bg-amber-400 hover:bg-amber-500 text-slate-950 border-amber-500 shadow-sm'
+                : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 dark:border-slate-600'
+            }`}
+          >
+            <FileText className="w-4 h-4 shrink-0" />
+            <span>واجب</span>
+          </button>
+
+          {isGroupEnglish && (
+            <button
+              type="button"
+              aria-pressed={sessionControls.recitation}
+              onClick={() => toggleSessionControl('recitation')}
+              className={`flex items-center gap-1.5 px-4 py-2 text-xs font-extrabold rounded-xl border transition active:scale-95 ${
+                sessionControls.recitation
+                  ? 'bg-amber-400 hover:bg-amber-500 text-slate-950 border-amber-500 shadow-sm'
+                  : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 dark:border-slate-600'
+              }`}
+            >
+              <BookOpen className="w-4 h-4 shrink-0" />
+              <span>تسميع</span>
+            </button>
+          )}
         </div>
 
         {/* Academic Week Info Strip */}
@@ -2847,7 +3126,72 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
         </div>
       )}
 
-      {/* Modal: Word Recitation (تسميع الكلمات) Selection Menu */}
+      {/* Modal: Homework (الواجب) Selection Menu — 3 choices */}
+      {homeworkModalItem && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+          onClick={() => setHomeworkModalItem(null)}
+        >
+          <div
+            className="w-full max-w-sm rounded-3xl bg-white dark:bg-slate-900 p-5 shadow-2xl border border-slate-200 dark:border-slate-800 space-y-4 text-right"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-xl bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200 flex items-center justify-center shrink-0">
+                  <FileText className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                    الواجب
+                  </h3>
+                  <p className="text-[11px] font-bold text-slate-500">
+                    {homeworkModalItem.student.full_name} (#{homeworkModalItem.student.student_code})
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setHomeworkModalItem(null)}
+                className="p-1.5 rounded-xl text-slate-400 hover:text-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              {HOMEWORK_MENU_OPTIONS.map((opt) => {
+                const currentHw =
+                  homeworkModalItem.record?.homework_status &&
+                  homeworkModalItem.record.homework_status !== 'none'
+                    ? homeworkModalItem.record.homework_status
+                    : 'completed';
+                const isSelected = currentHw === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() =>
+                      handleSelectHomeworkStatus(homeworkModalItem, opt.id, opt.label)
+                    }
+                    className={`w-full flex items-center justify-between gap-3 px-4 py-3 rounded-2xl border text-xs font-extrabold transition active:scale-[0.98] ${opt.badgeClass} ${
+                      isSelected ? 'ring-2 ring-slate-400/50 dark:ring-slate-500/60' : ''
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${opt.dotClass}`} />
+                      <span>{opt.label}</span>
+                    </span>
+                    {isSelected && <Check className="w-4 h-4 shrink-0" />}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Word Recitation (التسميع) Selection Menu — 3 choices */}
       {recitationModalItem &&
         canShowWordRecitation(activeGroupObj?.subject, recitationModalItem.student.group_subject) && (
         <div
@@ -2865,7 +3209,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
                 </div>
                 <div>
                   <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
-                    تسميع الكلمات
+                    التسميع
                   </h3>
                   <p className="text-[11px] font-bold text-slate-500">
                     {recitationModalItem.student.full_name} (#{recitationModalItem.student.student_code})
@@ -2882,14 +3226,19 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
             </div>
 
             <div className="space-y-2">
-              {WORD_RECITATION_OPTIONS.map((opt) => {
-                const isSelected = recitationModalItem.record?.teacher_notes?.includes(opt.noteText);
+              {WORD_RECITATION_MENU_OPTIONS.map((opt) => {
+                const currentRecitation = parseAttendanceFlagState(
+                  recitationModalItem.record?.teacher_notes
+                ).recitation;
+                const effectiveCurrent =
+                  currentRecitation === 'none' ? 'completed' : currentRecitation;
+                const isSelected = effectiveCurrent === opt.id;
                 return (
                   <button
                     key={opt.id}
                     type="button"
                     onClick={() =>
-                      handleSelectWordRecitation(recitationModalItem, opt.noteText, opt.label)
+                      handleSelectWordRecitation(recitationModalItem, opt.id, opt.label)
                     }
                     className={`w-full flex items-center justify-between gap-3 px-4 py-3 rounded-2xl border text-xs font-extrabold transition active:scale-[0.98] ${opt.badgeClass} ${
                       isSelected ? 'ring-2 ring-indigo-500/40' : ''
@@ -2903,24 +3252,6 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
                   </button>
                 );
               })}
-
-              <button
-                type="button"
-                onClick={() =>
-                  handleSelectWordRecitation(
-                    recitationModalItem,
-                    DEFAULT_NO_RECITATION_NOTE,
-                    DEFAULT_NO_RECITATION_NOTE
-                  )
-                }
-                className="w-full flex items-center justify-between gap-2 px-4 py-2.5 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-bold transition"
-              >
-                <span>{DEFAULT_NO_RECITATION_NOTE}</span>
-                {(!recitationModalItem.record?.teacher_notes ||
-                  recitationModalItem.record.teacher_notes.includes(DEFAULT_NO_RECITATION_NOTE)) && (
-                  <Check className="w-3.5 h-3.5 shrink-0" />
-                )}
-              </button>
             </div>
           </div>
         </div>
