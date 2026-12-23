@@ -12,6 +12,11 @@ data/
 .aistudio/
 *.apk
 *.aab
+*.jks
+*.keystore
+*.p12
+*.pfx
+keystore.properties
 public/assets/aistudio/
 
 # Generated Capacitor Android files

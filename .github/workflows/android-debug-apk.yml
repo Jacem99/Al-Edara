@@ -56,15 +56,96 @@ jobs:
       - name: Run isolated sql.js backup/restore tests
         run: npx tsx tests/sqljs-backup-restore.test.ts
 
+      - name: Run isolated sql.js upgrade & migration compatibility tests
+        run: npx tsx tests/sqljs-upgrade-migration.test.ts
+
+      - name: Run APK update & configuration contract tests
+        run: npx tsx tests/apk-update-config.test.ts
+
       - name: Build Android web bundle
         run: npm run build:android
 
       - name: Sync Capacitor Android project
         run: npx cap sync android
 
+      - name: Validate monotonic versionCode and required fixed debug signing secrets
+        id: version_and_signing
+        shell: bash
+        env:
+          VERSION_CODE_OFFSET: ${{ vars.VERSION_CODE_OFFSET }}
+          MIN_PREVIOUS_VERSION_CODE: ${{ vars.MIN_PREVIOUS_VERSION_CODE }}
+          CUSTOM_VERSION_NAME: ${{ vars.APP_VERSION_NAME }}
+          SECRET_KEYSTORE_B64: ${{ secrets.ALEDARA_DEBUG_KEYSTORE_BASE64 }}
+          SECRET_STORE_PASSWORD: ${{ secrets.ALEDARA_DEBUG_STORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.ALEDARA_DEBUG_KEY_ALIAS }}
+          SECRET_KEY_PASSWORD: ${{ secrets.ALEDARA_DEBUG_KEY_PASSWORD }}
+          VAR_CERT_SHA256: ${{ vars.ALEDARA_DEBUG_CERT_SHA256 }}
+          SECRET_CERT_SHA256: ${{ secrets.ALEDARA_DEBUG_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          OFFSET="${VERSION_CODE_OFFSET:-1}"
+          MIN_PREV="${MIN_PREVIOUS_VERSION_CODE:-1}"
+
+          if ! [[ "$OFFSET" =~ ^[0-9]+$ ]]; then
+            echo "::error::VERSION_CODE_OFFSET must be a non-negative integer (got '$OFFSET')."
+            exit 1
+          fi
+          if ! [[ "$MIN_PREV" =~ ^[0-9]+$ ]]; then
+            echo "::error::MIN_PREVIOUS_VERSION_CODE must be a non-negative integer (got '$MIN_PREV')."
+            exit 1
+          fi
+
+          NEW_VERSION_CODE=$(( OFFSET + GITHUB_RUN_NUMBER ))
+          if [ "$NEW_VERSION_CODE" -le "$MIN_PREV" ]; then
+            echo "::error::Computed versionCode ($NEW_VERSION_CODE) must be strictly greater than MIN_PREVIOUS_VERSION_CODE ($MIN_PREV)."
+            exit 1
+          fi
+          if [ "$NEW_VERSION_CODE" -gt 2100000000 ]; then
+            echo "::error::Computed versionCode ($NEW_VERSION_CODE) exceeds Android maximum (2100000000)."
+            exit 1
+          fi
+          NEW_VERSION_NAME="${CUSTOM_VERSION_NAME:-1.0.${NEW_VERSION_CODE}}"
+          CERT_SHA256_INPUT="${VAR_CERT_SHA256:-${SECRET_CERT_SHA256:-}}"
+
+          MISSING=()
+          [ -z "${SECRET_KEYSTORE_B64:-}" ] && MISSING+=("ALEDARA_DEBUG_KEYSTORE_BASE64")
+          [ -z "${SECRET_STORE_PASSWORD:-}" ] && MISSING+=("ALEDARA_DEBUG_STORE_PASSWORD")
+          [ -z "${SECRET_KEY_ALIAS:-}" ] && MISSING+=("ALEDARA_DEBUG_KEY_ALIAS")
+          [ -z "${SECRET_KEY_PASSWORD:-}" ] && MISSING+=("ALEDARA_DEBUG_KEY_PASSWORD")
+          [ -z "$CERT_SHA256_INPUT" ] && MISSING+=("ALEDARA_DEBUG_CERT_SHA256")
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            echo "::error::Missing required GitHub Secrets/Variables for fixed in-place-updatable debug signing: ${MISSING[*]}"
+            echo "Refusing to fall back to an ephemeral runner debug keystore (would cause INSTALL_FAILED_UPDATE_INCOMPATIBLE)."
+            exit 1
+          fi
+
+          EXPECTED_CERT="$(printf '%s' "$CERT_SHA256_INPUT" | tr -d ':\r\n ' | tr 'A-F' 'a-f')"
+          if ! [[ "$EXPECTED_CERT" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::ALEDARA_DEBUG_CERT_SHA256 must be a valid 64-hex-character SHA-256 certificate digest (colons optional)."
+            exit 1
+          fi
+
+          KEYSTORE_PATH="$RUNNER_TEMP/aledara-debug.keystore"
+          printf '%s' "$SECRET_KEYSTORE_B64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+          test -s "$KEYSTORE_PATH"
+
+          echo "version_code=${NEW_VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${NEW_VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "keystore_path=${KEYSTORE_PATH}" >> "$GITHUB_OUTPUT"
+          echo "Prepared versionCode=${NEW_VERSION_CODE}, versionName=${NEW_VERSION_NAME} (min previous=${MIN_PREV})."
+
       - name: Run Android Gradle JVM unit tests
         working-directory: android
         shell: bash
+        env:
+          APP_VERSION_CODE: ${{ steps.version_and_signing.outputs.version_code }}
+          APP_VERSION_NAME: ${{ steps.version_and_signing.outputs.version_name }}
+          REQUIRE_FIXED_SIGNING: 'true'
+          ALEDARA_DEBUG_KEYSTORE_PATH: ${{ steps.version_and_signing.outputs.keystore_path }}
+          ALEDARA_DEBUG_STORE_PASSWORD: ${{ secrets.ALEDARA_DEBUG_STORE_PASSWORD }}
+          ALEDARA_DEBUG_KEY_ALIAS: ${{ secrets.ALEDARA_DEBUG_KEY_ALIAS }}
+          ALEDARA_DEBUG_KEY_PASSWORD: ${{ secrets.ALEDARA_DEBUG_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           chmod +x gradlew
@@ -89,23 +170,107 @@ jobs:
       - name: Build Debug APK with Gradle
         working-directory: android
         shell: bash
+        env:
+          APP_VERSION_CODE: ${{ steps.version_and_signing.outputs.version_code }}
+          APP_VERSION_NAME: ${{ steps.version_and_signing.outputs.version_name }}
+          REQUIRE_FIXED_SIGNING: 'true'
+          ALEDARA_DEBUG_KEYSTORE_PATH: ${{ steps.version_and_signing.outputs.keystore_path }}
+          ALEDARA_DEBUG_STORE_PASSWORD: ${{ secrets.ALEDARA_DEBUG_STORE_PASSWORD }}
+          ALEDARA_DEBUG_KEY_ALIAS: ${{ secrets.ALEDARA_DEBUG_KEY_ALIAS }}
+          ALEDARA_DEBUG_KEY_PASSWORD: ${{ secrets.ALEDARA_DEBUG_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon --stacktrace
 
-      - name: Verify APK integrity, size, and SHA-256 checksum
+      - name: Verify APK integrity, versionCode, applicationId, and pinned signing certificate
         shell: bash
+        env:
+          EXPECTED_APP_ID: com.aledara.teachermanager
+          EXPECTED_VERSION_CODE: ${{ steps.version_and_signing.outputs.version_code }}
+          EXPECTED_VERSION_NAME: ${{ steps.version_and_signing.outputs.version_name }}
+          MIN_PREVIOUS_VERSION_CODE: ${{ vars.MIN_PREVIOUS_VERSION_CODE }}
+          VAR_CERT_SHA256: ${{ vars.ALEDARA_DEBUG_CERT_SHA256 }}
+          SECRET_CERT_SHA256: ${{ secrets.ALEDARA_DEBUG_CERT_SHA256 }}
         run: |
           set -euo pipefail
           APK_PATH="android/app/build/outputs/apk/debug/app-debug.apk"
           test -f "$APK_PATH"
           test -s "$APK_PATH"
           unzip -tq "$APK_PATH"
+
+          BUILD_TOOLS_DIR="$ANDROID_HOME/build-tools/36.0.0"
+          AAPT2="$BUILD_TOOLS_DIR/aapt2"
+          APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
+          test -x "$AAPT2"
+          test -x "$APKSIGNER"
+
+          BADGING="$("$AAPT2" dump badging "$APK_PATH")"
+          ACTUAL_APP_ID="$(printf '%s\n' "$BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n1)"
+          ACTUAL_VERSION_CODE="$(printf '%s\n' "$BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" | head -n1)"
+          ACTUAL_VERSION_NAME="$(printf '%s\n' "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -n1)"
+
+          if [ "$ACTUAL_APP_ID" != "$EXPECTED_APP_ID" ]; then
+            echo "::error::applicationId mismatch: expected '$EXPECTED_APP_ID', got '$ACTUAL_APP_ID'."
+            exit 1
+          fi
+          if [ "$ACTUAL_VERSION_CODE" != "$EXPECTED_VERSION_CODE" ]; then
+            echo "::error::versionCode mismatch: expected '$EXPECTED_VERSION_CODE', got '$ACTUAL_VERSION_CODE'."
+            exit 1
+          fi
+          if [ "$ACTUAL_VERSION_NAME" != "$EXPECTED_VERSION_NAME" ]; then
+            echo "::error::versionName mismatch: expected '$EXPECTED_VERSION_NAME', got '$ACTUAL_VERSION_NAME'."
+            exit 1
+          fi
+          MIN_PREV="${MIN_PREVIOUS_VERSION_CODE:-1}"
+          if [ "$ACTUAL_VERSION_CODE" -le "$MIN_PREV" ]; then
+            echo "::error::APK versionCode ($ACTUAL_VERSION_CODE) is not greater than MIN_PREVIOUS_VERSION_CODE ($MIN_PREV)."
+            exit 1
+          fi
+
+          CERT_OUTPUT="$("$APKSIGNER" verify --verbose --print-certs "$APK_PATH")"
+          SIGNER_COUNT="$(printf '%s\n' "$CERT_OUTPUT" | grep -c 'certificate SHA-256 digest:' || true)"
+          if [ "$SIGNER_COUNT" -ne 1 ]; then
+            echo "::error::Expected exactly 1 APK signing certificate, found $SIGNER_COUNT."
+            exit 1
+          fi
+          ACTUAL_CERT="$(printf '%s\n' "$CERT_OUTPUT" | grep -m1 'Signer #1 certificate SHA-256 digest:' | awk -F': ' '{print $2}' | tr -d ':\r\n ' | tr 'A-F' 'a-f')"
+          CERT_SHA256_INPUT="${VAR_CERT_SHA256:-${SECRET_CERT_SHA256:-}}"
+          EXPECTED_CERT="$(printf '%s' "$CERT_SHA256_INPUT" | tr -d ':\r\n ' | tr 'A-F' 'a-f')"
+
+          if [ -z "$ACTUAL_CERT" ] || [ "$ACTUAL_CERT" != "$EXPECTED_CERT" ]; then
+            echo "::error::Signing certificate SHA-256 mismatch! Expected '$EXPECTED_CERT', got '$ACTUAL_CERT'."
+            echo "This APK would NOT install as an in-place update over previously signed APKs."
+            exit 1
+          fi
+
           ls -lh "$APK_PATH"
-          sha256sum "$APK_PATH"
           cp "$APK_PATH" Al-Edara-debug.apk
+          APK_SHA256="$(sha256sum Al-Edara-debug.apk | awk '{print $1}')"
           sha256sum Al-Edara-debug.apk > Al-Edara-debug.apk.sha256
+          {
+            echo "applicationId=${ACTUAL_APP_ID}"
+            echo "versionCode=${ACTUAL_VERSION_CODE}"
+            echo "versionName=${ACTUAL_VERSION_NAME}"
+            echo "signingCertSha256=${ACTUAL_CERT}"
+            echo "apkSha256=${APK_SHA256}"
+          } > Al-Edara-debug-metadata.txt
+          cat Al-Edara-debug-metadata.txt
+          {
+            echo "### Al-Edara Debug APK Verified"
+            echo "- **applicationId:** \`${ACTUAL_APP_ID}\`"
+            echo "- **versionCode:** \`${ACTUAL_VERSION_CODE}\`"
+            echo "- **versionName:** \`${ACTUAL_VERSION_NAME}\`"
+            echo "- **signingCertSha256:** \`${ACTUAL_CERT}\`"
+            echo "- **apkSha256:** \`${APK_SHA256}\`"
+            echo "- **Recommended next step:** After installing/publishing this APK, update repository variable \`MIN_PREVIOUS_VERSION_CODE=${ACTUAL_VERSION_CODE}\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup decoded temporary keystore
+        if: always()
+        shell: bash
+        run: |
+          rm -f "$RUNNER_TEMP/aledara-debug.keystore" || true
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
@@ -114,5 +279,6 @@ jobs:
           path: |
             Al-Edara-debug.apk
             Al-Edara-debug.apk.sha256
+            Al-Edara-debug-metadata.txt
           if-no-files-found: error
           retention-days: 30

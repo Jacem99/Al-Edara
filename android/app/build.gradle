@@ -1,14 +1,87 @@
 apply plugin: 'com.android.application'
 
+def localKeystoreProps = new Properties()
+def localKeystoreFile = rootProject.file('keystore.properties')
+if (localKeystoreFile.exists()) {
+    localKeystoreFile.withInputStream { stream ->
+        localKeystoreProps.load(stream)
+    }
+}
+
+def readConfigValue = { String key ->
+    def propVal = project.findProperty(key)
+    if (propVal != null && propVal.toString().trim()) {
+        return propVal.toString().trim()
+    }
+    def envVal = System.getenv(key)
+    if (envVal != null && envVal.trim()) {
+        return envVal.trim()
+    }
+    def fileVal = localKeystoreProps.getProperty(key)
+    if (fileVal != null && fileVal.trim()) {
+        return fileVal.trim()
+    }
+    return null
+}
+
+def requireFixedSigning = 'true'.equalsIgnoreCase(readConfigValue('REQUIRE_FIXED_SIGNING') ?: 'false')
+def rawVersionCode = readConfigValue('APP_VERSION_CODE')
+def resolvedVersionCode = 1
+if (rawVersionCode != null) {
+    if (!(rawVersionCode ==~ /^[0-9]+$/)) {
+        throw new GradleException("APP_VERSION_CODE must be a positive integer (got '${rawVersionCode}').")
+    }
+    def parsedVersionCode = new BigInteger(rawVersionCode)
+    if (parsedVersionCode < BigInteger.ONE || parsedVersionCode > BigInteger.valueOf(2100000000L)) {
+        throw new GradleException("APP_VERSION_CODE must be between 1 and 2100000000 (got ${rawVersionCode}).")
+    }
+    resolvedVersionCode = parsedVersionCode.intValueExact()
+} else if (requireFixedSigning) {
+    throw new GradleException("APP_VERSION_CODE is required when REQUIRE_FIXED_SIGNING=true so APK updates strictly advance versionCode.")
+}
+
+def resolvedVersionName = readConfigValue('APP_VERSION_NAME') ?: "1.0"
+
+def debugKeystorePath = readConfigValue('ALEDARA_DEBUG_KEYSTORE_PATH')
+def debugStorePassword = readConfigValue('ALEDARA_DEBUG_STORE_PASSWORD')
+def debugKeyAlias = readConfigValue('ALEDARA_DEBUG_KEY_ALIAS')
+def debugKeyPassword = readConfigValue('ALEDARA_DEBUG_KEY_PASSWORD')
+def signingValues = [debugKeystorePath, debugStorePassword, debugKeyAlias, debugKeyPassword]
+def providedSigningCount = signingValues.count { it != null }
+def hasCompleteFixedDebugSigning = (providedSigningCount == 4)
+
+if (providedSigningCount > 0 && !hasCompleteFixedDebugSigning) {
+    throw new GradleException("Incomplete debug signing configuration: provide all of ALEDARA_DEBUG_KEYSTORE_PATH, ALEDARA_DEBUG_STORE_PASSWORD, ALEDARA_DEBUG_KEY_ALIAS, and ALEDARA_DEBUG_KEY_PASSWORD.")
+}
+if (requireFixedSigning && !hasCompleteFixedDebugSigning) {
+    throw new GradleException("Fixed debug signing is required (REQUIRE_FIXED_SIGNING=true) to guarantee in-place APK updates without INSTALL_FAILED_UPDATE_INCOMPATIBLE. Configure GitHub Secrets.")
+}
+if (hasCompleteFixedDebugSigning) {
+    def resolvedKeystore = file(debugKeystorePath)
+    if (!resolvedKeystore.exists() || resolvedKeystore.length() == 0) {
+        throw new GradleException("Configured debug keystore file does not exist or is empty: ${resolvedKeystore.absolutePath}")
+    }
+}
+
 android {
     namespace = "com.aledara.teachermanager"
     compileSdk = rootProject.ext.compileSdkVersion
+    signingConfigs {
+        if (hasCompleteFixedDebugSigning) {
+            debug {
+                storeFile file(debugKeystorePath)
+                storePassword debugStorePassword
+                keyAlias debugKeyAlias
+                keyPassword debugKeyPassword
+            }
+        }
+    }
     defaultConfig {
         applicationId "com.aledara.teachermanager"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 1
-        versionName "1.0"
+        versionCode resolvedVersionCode
+        versionName resolvedVersionName
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -17,6 +90,11 @@ android {
         }
     }
     buildTypes {
+        debug {
+            if (hasCompleteFixedDebugSigning) {
+                signingConfig signingConfigs.debug
+            }
+        }
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'

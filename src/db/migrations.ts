@@ -941,6 +941,12 @@ export async function applyStructuredMigrations(
   const fromVersion =
     appliedVersionsList.length > 0 ? Math.max(...appliedVersionsList) : 0;
 
+  if (fromVersion > CURRENT_SCHEMA_VERSION) {
+    throw new Error(
+      `إصدار مخطط قاعدة البيانات (${fromVersion}) أحدث من إصدار التطبيق الحالي (${CURRENT_SCHEMA_VERSION})؛ تم إيقاف الفتح لحماية البيانات ومنع الرجوع لإصدار أقدم.`
+    );
+  }
+
   const pending = MIGRATIONS.filter((m) => !appliedSet.has(m.version)).sort(
     (a, b) => a.version - b.version
   );
