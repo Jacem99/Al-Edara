@@ -1,0 +1,51 @@
+# Reproducible hash-pinned lockfile for bootstrap-fixed-debug-keystore.yml
+# Target: CPython 3.12 on Ubuntu Linux x86_64 (glibc / manylinux)
+# Root requirement: py7zr==1.1.0
+# Generated from official PyPI JSON API and verified by downloading each wheel
+# from files.pythonhosted.org and matching its SHA-256 digest and .dist-info/METADATA.
+# Runtime transitive dependencies inspected directly inside every wheel METADATA:
+# all 9 direct dependencies have zero further runtime Requires-Dist entries.
+# Excluded by environment markers on CPython 3.12 Linux x86_64:
+#   - brotlicffi>=1.2.0.0 (PyPy only)
+# Note: actual execution of `pip install --require-hashes` on Ubuntu Python 3.12
+# must still be performed on GitHub-hosted ubuntu-latest or an equivalent host.
+
+backports.zstd==1.9.0 \
+    --hash=sha256:30d3589e6aeee6253a06333efc5452b8eef96e8f2deca6c6fea532bcf01eed32
+    # wheel: backports_zstd-1.9.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
+
+brotli==1.2.1 \
+    --hash=sha256:4b9dd0173ca5e01d1eb307d3c184fe8c09bdc168ede560889b1018d216d38c61
+    # wheel: brotli-1.2.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+
+inflate64==1.0.4 \
+    --hash=sha256:62d1aac3aba094ae42e27ce7581b414c90f218248be0953b6aeb11a127225e5d
+    # wheel: inflate64-1.0.4-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
+
+multivolumefile==0.2.3 \
+    --hash=sha256:237f4353b60af1703087cf7725755a1f6fcaeeea48421e1896940cd1c920d678
+    # wheel: multivolumefile-0.2.3-py3-none-any.whl
+
+psutil==7.2.2 \
+    --hash=sha256:076a2d2f923fd4821644f5ba89f059523da90dc9014e85f8e45a5774ca5bc6f9
+    # wheel: psutil-7.2.2-cp36-abi3-manylinux2010_x86_64.manylinux_2_12_x86_64.manylinux_2_28_x86_64.whl
+
+py7zr==1.1.0 \
+    --hash=sha256:5921bc30fb72b5453aafe3b2183664c08ef508cde2655988d5e9bd6078353ef7
+    # wheel: py7zr-1.1.0-py3-none-any.whl
+
+pybcj==1.0.8 \
+    --hash=sha256:a50b58f9b9d9978c55e3219b6816a1021a778b028a810b36aa754407591cb5ae
+    # wheel: pybcj-1.0.8-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
+
+pycryptodomex==3.24.2 \
+    --hash=sha256:e340408a601003f235b50117cd16f87b2a5b4760765aafe93340eeaadeb0414d
+    # wheel: pycryptodomex-3.24.2-cp37-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+
+pyppmd==1.3.3 \
+    --hash=sha256:1a1aeacae8796229b53dea13c429c5a51d749f9161613d1592fff93b6b305afb
+    # wheel: pyppmd-1.3.3-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
+
+texttable==1.7.6 \
+    --hash=sha256:34ffb8aa73dc6b1f4a2fc277b3352a82c5f73b7e37e1e3b88d484c01afbd52ea
+    # wheel: texttable-1.7.6-py2.py3-none-any.whl
