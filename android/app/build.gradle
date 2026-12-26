@@ -40,6 +40,55 @@ if (rawVersionCode != null) {
     throw new GradleException("APP_VERSION_CODE is required when REQUIRE_FIXED_SIGNING=true so APK updates strictly advance versionCode.")
 }
 
+def versionFloorFile = rootProject.file('version-floor.properties')
+def repoVersionFloor = null
+if (versionFloorFile.exists()) {
+    def floorProps = new Properties()
+    versionFloorFile.withInputStream { stream ->
+        floorProps.load(stream)
+    }
+    def rawRepoFloor = floorProps.getProperty('LAST_APPROVED_VERSION_CODE')?.trim()
+    if (rawRepoFloor == null || rawRepoFloor.isEmpty() || !(rawRepoFloor ==~ /^[0-9]+$/)) {
+        throw new GradleException("android/version-floor.properties must define a non-negative integer LAST_APPROVED_VERSION_CODE (got '${rawRepoFloor}').")
+    }
+    def parsedRepoFloor = new BigInteger(rawRepoFloor)
+    if (parsedRepoFloor >= BigInteger.valueOf(2100000000L)) {
+        throw new GradleException("LAST_APPROVED_VERSION_CODE (${rawRepoFloor}) must be strictly less than 2100000000.")
+    }
+    repoVersionFloor = parsedRepoFloor
+} else if (requireFixedSigning) {
+    throw new GradleException("android/version-floor.properties is required when REQUIRE_FIXED_SIGNING=true to prevent versionCode regression.")
+}
+
+def rawMinPrevVersionCode = readConfigValue('MIN_PREVIOUS_VERSION_CODE')
+def parsedMinPrev = null
+if (rawMinPrevVersionCode != null) {
+    if (!(rawMinPrevVersionCode ==~ /^[0-9]+$/)) {
+        throw new GradleException("MIN_PREVIOUS_VERSION_CODE must be a non-negative integer (got '${rawMinPrevVersionCode}').")
+    }
+    parsedMinPrev = new BigInteger(rawMinPrevVersionCode)
+    if (parsedMinPrev >= BigInteger.valueOf(2100000000L)) {
+        throw new GradleException("MIN_PREVIOUS_VERSION_CODE (${rawMinPrevVersionCode}) must be strictly less than 2100000000.")
+    }
+} else if (requireFixedSigning) {
+    throw new GradleException("MIN_PREVIOUS_VERSION_CODE is required when REQUIRE_FIXED_SIGNING=true (cannot be bypassed by omitting the variable).")
+}
+
+if (requireFixedSigning) {
+    if (parsedMinPrev < repoVersionFloor) {
+        throw new GradleException("MIN_PREVIOUS_VERSION_CODE (${parsedMinPrev}) is lower than android/version-floor.properties LAST_APPROVED_VERSION_CODE (${repoVersionFloor}); refusing to build after detected floor rollback.")
+    }
+    def effectiveFloor = repoVersionFloor.max(parsedMinPrev)
+    if (BigInteger.valueOf(resolvedVersionCode) <= effectiveFloor) {
+        throw new GradleException("APP_VERSION_CODE (${resolvedVersionCode}) must be strictly greater than effective floor (${effectiveFloor}).")
+    }
+} else if (parsedMinPrev != null) {
+    def effectiveFloor = (repoVersionFloor != null) ? repoVersionFloor.max(parsedMinPrev) : parsedMinPrev
+    if (BigInteger.valueOf(resolvedVersionCode) <= effectiveFloor) {
+        throw new GradleException("APP_VERSION_CODE (${resolvedVersionCode}) must be strictly greater than effective floor (${effectiveFloor}).")
+    }
+}
+
 def resolvedVersionName = readConfigValue('APP_VERSION_NAME') ?: "1.0"
 
 def debugKeystorePath = readConfigValue('ALEDARA_DEBUG_KEYSTORE_PATH')
@@ -55,6 +104,9 @@ if (providedSigningCount > 0 && !hasCompleteFixedDebugSigning) {
 }
 if (requireFixedSigning && !hasCompleteFixedDebugSigning) {
     throw new GradleException("Fixed debug signing is required (REQUIRE_FIXED_SIGNING=true) to guarantee in-place APK updates without INSTALL_FAILED_UPDATE_INCOMPATIBLE. Configure GitHub Secrets.")
+}
+if (!requireFixedSigning && !hasCompleteFixedDebugSigning) {
+    logger.warn("WARNING: Building without fixed debug signing (REQUIRE_FIXED_SIGNING=false). Do NOT install this APK as an update over a permanently signed Al-Edara APK.")
 }
 if (hasCompleteFixedDebugSigning) {
     def resolvedKeystore = file(debugKeystorePath)

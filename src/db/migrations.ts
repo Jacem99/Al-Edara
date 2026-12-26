@@ -814,7 +814,7 @@ export const MIGRATIONS: readonly MigrationDefinition[] = [
     async up(tx: TransactionRunner): Promise<void> {
       const cols = await getTableColumns(tx, 'attendance_records');
       if (cols.size > 0 && !cols.has('late_minutes')) {
-        await tx.run(`ALTER TABLE attendance_records ADD COLUMN late_minutes INTEGER`);
+        await tx.run(`ALTER TABLE attendance_records ADD COLUMN late_minutes INTEGER DEFAULT 0`);
       }
     },
   },
@@ -982,7 +982,9 @@ export async function applyStructuredMigrations(
     }
 
     const finalVersion = Math.max(fromVersion, ...newlyApplied);
-    await tx.run(`PRAGMA user_version = ${finalVersion}`);
+    // Use query() (selectSQL / _db.query on Android) matching nativeSqliteAdapter PRAGMA convention
+    // so PRAGMA never relies on SQLiteStatement.executeUpdateDelete().
+    await tx.query(`PRAGMA user_version = ${finalVersion};`);
   });
 
   const toVersion = Math.max(fromVersion, ...newlyApplied);
