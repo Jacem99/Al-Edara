@@ -1,0 +1,185 @@
+apply plugin: 'com.android.application'
+
+def localKeystoreProps = new Properties()
+def localKeystoreFile = rootProject.file('keystore.properties')
+if (localKeystoreFile.exists()) {
+    localKeystoreFile.withInputStream { stream ->
+        localKeystoreProps.load(stream)
+    }
+}
+
+def readConfigValue = { String key ->
+    def propVal = project.findProperty(key)
+    if (propVal != null && propVal.toString().trim()) {
+        return propVal.toString().trim()
+    }
+    def envVal = System.getenv(key)
+    if (envVal != null && envVal.trim()) {
+        return envVal.trim()
+    }
+    def fileVal = localKeystoreProps.getProperty(key)
+    if (fileVal != null && fileVal.trim()) {
+        return fileVal.trim()
+    }
+    return null
+}
+
+def requireFixedSigning = 'true'.equalsIgnoreCase(readConfigValue('REQUIRE_FIXED_SIGNING') ?: 'false')
+def rawVersionCode = readConfigValue('APP_VERSION_CODE')
+def resolvedVersionCode = 1
+if (rawVersionCode != null) {
+    if (!(rawVersionCode ==~ /^[0-9]+$/)) {
+        throw new GradleException("APP_VERSION_CODE must be a positive integer (got '${rawVersionCode}').")
+    }
+    def parsedVersionCode = new BigInteger(rawVersionCode)
+    if (parsedVersionCode < BigInteger.ONE || parsedVersionCode > BigInteger.valueOf(2100000000L)) {
+        throw new GradleException("APP_VERSION_CODE must be between 1 and 2100000000 (got ${rawVersionCode}).")
+    }
+    resolvedVersionCode = parsedVersionCode.intValueExact()
+} else if (requireFixedSigning) {
+    throw new GradleException("APP_VERSION_CODE is required when REQUIRE_FIXED_SIGNING=true so APK updates strictly advance versionCode.")
+}
+
+def versionFloorFile = rootProject.file('version-floor.properties')
+def repoVersionFloor = null
+if (versionFloorFile.exists()) {
+    def floorProps = new Properties()
+    versionFloorFile.withInputStream { stream ->
+        floorProps.load(stream)
+    }
+    def rawRepoFloor = floorProps.getProperty('LAST_APPROVED_VERSION_CODE')?.trim()
+    if (rawRepoFloor == null || rawRepoFloor.isEmpty() || !(rawRepoFloor ==~ /^[0-9]+$/)) {
+        throw new GradleException("android/version-floor.properties must define a non-negative integer LAST_APPROVED_VERSION_CODE (got '${rawRepoFloor}').")
+    }
+    def parsedRepoFloor = new BigInteger(rawRepoFloor)
+    if (parsedRepoFloor >= BigInteger.valueOf(2100000000L)) {
+        throw new GradleException("LAST_APPROVED_VERSION_CODE (${rawRepoFloor}) must be strictly less than 2100000000.")
+    }
+    repoVersionFloor = parsedRepoFloor
+} else if (requireFixedSigning) {
+    throw new GradleException("android/version-floor.properties is required when REQUIRE_FIXED_SIGNING=true to prevent versionCode regression.")
+}
+
+def rawMinPrevVersionCode = readConfigValue('MIN_PREVIOUS_VERSION_CODE')
+def parsedMinPrev = null
+if (rawMinPrevVersionCode != null) {
+    if (!(rawMinPrevVersionCode ==~ /^[0-9]+$/)) {
+        throw new GradleException("MIN_PREVIOUS_VERSION_CODE must be a non-negative integer (got '${rawMinPrevVersionCode}').")
+    }
+    parsedMinPrev = new BigInteger(rawMinPrevVersionCode)
+    if (parsedMinPrev >= BigInteger.valueOf(2100000000L)) {
+        throw new GradleException("MIN_PREVIOUS_VERSION_CODE (${rawMinPrevVersionCode}) must be strictly less than 2100000000.")
+    }
+} else if (requireFixedSigning) {
+    throw new GradleException("MIN_PREVIOUS_VERSION_CODE is required when REQUIRE_FIXED_SIGNING=true (cannot be bypassed by omitting the variable).")
+}
+
+if (requireFixedSigning) {
+    if (parsedMinPrev < repoVersionFloor) {
+        throw new GradleException("MIN_PREVIOUS_VERSION_CODE (${parsedMinPrev}) is lower than android/version-floor.properties LAST_APPROVED_VERSION_CODE (${repoVersionFloor}); refusing to build after detected floor rollback.")
+    }
+    def effectiveFloor = repoVersionFloor.max(parsedMinPrev)
+    if (BigInteger.valueOf(resolvedVersionCode) <= effectiveFloor) {
+        throw new GradleException("APP_VERSION_CODE (${resolvedVersionCode}) must be strictly greater than effective floor (${effectiveFloor}).")
+    }
+} else if (parsedMinPrev != null) {
+    def effectiveFloor = (repoVersionFloor != null) ? repoVersionFloor.max(parsedMinPrev) : parsedMinPrev
+    if (BigInteger.valueOf(resolvedVersionCode) <= effectiveFloor) {
+        throw new GradleException("APP_VERSION_CODE (${resolvedVersionCode}) must be strictly greater than effective floor (${effectiveFloor}).")
+    }
+}
+
+def resolvedVersionName = readConfigValue('APP_VERSION_NAME') ?: "1.0"
+
+def debugKeystorePath = readConfigValue('ALEDARA_DEBUG_KEYSTORE_PATH')
+def debugStorePassword = readConfigValue('ALEDARA_DEBUG_STORE_PASSWORD')
+def debugKeyAlias = readConfigValue('ALEDARA_DEBUG_KEY_ALIAS')
+def debugKeyPassword = readConfigValue('ALEDARA_DEBUG_KEY_PASSWORD')
+def signingValues = [debugKeystorePath, debugStorePassword, debugKeyAlias, debugKeyPassword]
+def providedSigningCount = signingValues.count { it != null }
+def hasCompleteFixedDebugSigning = (providedSigningCount == 4)
+
+if (providedSigningCount > 0 && !hasCompleteFixedDebugSigning) {
+    throw new GradleException("Incomplete debug signing configuration: provide all of ALEDARA_DEBUG_KEYSTORE_PATH, ALEDARA_DEBUG_STORE_PASSWORD, ALEDARA_DEBUG_KEY_ALIAS, and ALEDARA_DEBUG_KEY_PASSWORD.")
+}
+if (requireFixedSigning && !hasCompleteFixedDebugSigning) {
+    throw new GradleException("Fixed debug signing is required (REQUIRE_FIXED_SIGNING=true) to guarantee in-place APK updates without INSTALL_FAILED_UPDATE_INCOMPATIBLE. Configure GitHub Secrets.")
+}
+if (!requireFixedSigning && !hasCompleteFixedDebugSigning) {
+    logger.warn("WARNING: Building without fixed debug signing (REQUIRE_FIXED_SIGNING=false). Do NOT install this APK as an update over a permanently signed Al-Edara APK.")
+}
+if (hasCompleteFixedDebugSigning) {
+    def resolvedKeystore = file(debugKeystorePath)
+    if (!resolvedKeystore.exists() || resolvedKeystore.length() == 0) {
+        throw new GradleException("Configured debug keystore file does not exist or is empty: ${resolvedKeystore.absolutePath}")
+    }
+}
+
+android {
+    namespace = "com.aledara.teachermanager"
+    compileSdk = rootProject.ext.compileSdkVersion
+    signingConfigs {
+        if (hasCompleteFixedDebugSigning) {
+            debug {
+                storeFile file(debugKeystorePath)
+                storePassword debugStorePassword
+                keyAlias debugKeyAlias
+                keyPassword debugKeyPassword
+            }
+        }
+    }
+    defaultConfig {
+        applicationId "com.aledara.teachermanager"
+        minSdkVersion rootProject.ext.minSdkVersion
+        targetSdkVersion rootProject.ext.targetSdkVersion
+        versionCode resolvedVersionCode
+        versionName resolvedVersionName
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        aaptOptions {
+             // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
+             // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
+            ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+        }
+    }
+    buildTypes {
+        debug {
+            if (hasCompleteFixedDebugSigning) {
+                signingConfig signingConfigs.debug
+            }
+        }
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+        }
+    }
+}
+
+repositories {
+    flatDir{
+        dirs '../capacitor-cordova-android-plugins/src/main/libs', 'libs'
+    }
+}
+
+dependencies {
+    implementation fileTree(include: ['*.jar'], dir: 'libs')
+    implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
+    implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
+    implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
+    implementation "androidx.work:work-runtime:2.9.1"
+    implementation project(':capacitor-android')
+    testImplementation "junit:junit:$junitVersion"
+    androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
+    androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
+    implementation project(':capacitor-cordova-android-plugins')
+}
+
+apply from: 'capacitor.build.gradle'
+
+try {
+    def servicesJSON = file('google-services.json')
+    if (servicesJSON.text) {
+        apply plugin: 'com.google.gms.google-services'
+    }
+} catch(Exception e) {
+    logger.info("google-services.json not found, google-services plugin not applied. Push Notifications won't work")
+}
