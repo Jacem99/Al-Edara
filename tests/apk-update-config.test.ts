@@ -121,6 +121,55 @@ function run() {
     assert.doesNotMatch(pluginJava, /getInstalledAppSignatureInfo|GET_SIGNING_CERTIFICATES/);
   });
 
+  check('Approved signing cert SHA-256 is pinned and checked 3-way against GitHub config and apksigner output', () => {
+    const approvedCert = 'f2c5e99880b95ab4a9b7c948cbcffd3aa70f80f90833d6c42ee7e8832195110a';
+    assert.match(workflow, new RegExp(`PINNED_CERT_SHA256:\\s*'${approvedCert}'`));
+    assert.match(workflow, /"\$EXPECTED_CERT"\s*!=\s*"\$PINNED_CERT"/);
+    assert.match(workflow, /"\$ACTUAL_CERT"\s*!=\s*"\$PINNED_CERT"/);
+    assert.match(workflow, /"\$ACTUAL_CERT"\s*!=\s*"\$EXPECTED_CERT"/);
+  });
+
+  check('Workflow enforces explicit MIN_PREVIOUS_VERSION_CODE (no untrusted :-1 fallback) and SHA-pins all GitHub Actions', () => {
+    assert.doesNotMatch(workflow, /MIN_PREVIOUS_VERSION_CODE:-1/);
+    assert.match(workflow, /MIN_PREV_RAW="\$\{MIN_PREVIOUS_VERSION_CODE:-\}"/);
+    assert.match(workflow, /10#\$MIN_PREV_RAW/);
+    assert.match(gradle, /MIN_PREVIOUS_VERSION_CODE/);
+    assert.match(gradle, /WARNING: Building without fixed debug signing/);
+    const pkg = JSON.parse(read('package.json'));
+    assert.match(pkg.scripts['android:apk:debug'], /REQUIRE_FIXED_SIGNING=true/);
+    const usesLines = workflow
+      .split(/\r?\n/)
+      .filter((line) => /^\s*uses:\s*/.test(line));
+    assert.equal(usesLines.length, 6, `Expected 6 GitHub Actions uses lines, found ${usesLines.length}`);
+    for (const line of usesLines) {
+      assert.match(line, /@[0-9a-f]{40}\b/, `Action must be pinned to 40-char commit SHA: ${line}`);
+    }
+  });
+
+  check('Android 12+ dataExtractionRules blocks OS cloud/D2D extraction without altering local/SAF backup config', () => {
+    const manifest = read('android/app/src/main/AndroidManifest.xml');
+    const extractionRules = read('android/app/src/main/res/xml/data_extraction_rules.xml');
+    assert.match(manifest, /android:allowBackup="false"/);
+    assert.match(manifest, /android:fullBackupContent="false"/);
+    assert.match(manifest, /android:dataExtractionRules="@xml\/data_extraction_rules"/);
+    assert.match(extractionRules, /<cloud-backup>/);
+    assert.match(extractionRules, /<device-transfer>/);
+    assert.match(extractionRules, /<exclude domain="database" path="\." \/>/);
+    assert.match(extractionRules, /<exclude domain="file" path="\." \/>/);
+  });
+
+  check('Dual-anchor versionCode floor prevents regression locally and in CI even on variable reset', () => {
+    const floorContent = read('android/version-floor.properties');
+    assert.match(floorContent, /^LAST_APPROVED_VERSION_CODE=[0-9]+$/m);
+    assert.match(gradle, /version-floor\.properties/);
+    assert.match(gradle, /MIN_PREVIOUS_VERSION_CODE is required when REQUIRE_FIXED_SIGNING=true/);
+    assert.match(gradle, /parsedMinPrev < repoVersionFloor/);
+    assert.match(gradle, /repoVersionFloor\.max\(parsedMinPrev\)/);
+    assert.match(workflow, /android\/version-floor\.properties/);
+    assert.match(workflow, /"\$MIN_PREV"\s+-lt\s+"\$REPO_FLOOR"/);
+    assert.match(workflow, /sqljs-historical-fixtures\.test\.ts/);
+  });
+
   console.log(`\nALL ${passed} APK update & configuration contract tests PASSED.`);
 }
 
