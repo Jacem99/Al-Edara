@@ -23,16 +23,20 @@ function createDbHarness(db: any): {
     sql: string,
     params: SqlParam[] = []
   ): Promise<T[]> => {
-    const res = db.exec(sql, params);
-    if (!res || res.length === 0) return [];
-    const cols = res[0].columns;
-    return res[0].values.map((row: any[]) => {
-      const obj: Record<string, any> = {};
-      cols.forEach((c: string, i: number) => {
-        obj[c] = row[i];
-      });
-      return obj as T;
-    });
+    // Match production createSqlJsAdapter.query() in src/db/sqlite.ts (prepare/step/free)
+    const stmt = db.prepare(sql);
+    try {
+      if (params.length > 0) {
+        stmt.bind(params);
+      }
+      const rows: T[] = [];
+      while (stmt.step()) {
+        rows.push(stmt.getAsObject() as T);
+      }
+      return rows;
+    } finally {
+      stmt.free();
+    }
   };
 
   const directExecutor: DbExecutor = {
@@ -103,7 +107,7 @@ async function applyUpToVersion(db: any, targetVersion: number): Promise<void> {
         [m.version, m.name]
       );
     }
-    await tx.run(`PRAGMA user_version = ${targetVersion}`);
+    await tx.query(`PRAGMA user_version = ${targetVersion};`);
   });
   void directExecutor;
 }
@@ -357,6 +361,177 @@ async function runTests() {
       // Ensure DB was NOT wiped or replaced
       assert.equal(db.exec('SELECT COUNT(*) FROM students;')[0].values[0][0], 1);
       assert.equal(db.exec('SELECT MAX(version) FROM schema_migrations;')[0].values[0][0], 99);
+    } finally {
+      db.close();
+    }
+  });
+
+  await check('Every supported intermediate schema version (v1..v7 -> v8) upgrades cleanly with zero data loss, zero duplicates, valid FKs, and idempotent reopen', async () => {
+    for (const startVersion of [1, 2, 3, 4, 5, 6, 7]) {
+      const srcDb = new SQL.Database();
+      let snapshotBytes: Uint8Array;
+      try {
+        await applyUpToVersion(srcDb, startVersion);
+        srcDb.exec('PRAGMA foreign_keys = ON;');
+        if (startVersion === 1) {
+          srcDb.run(
+            `INSERT INTO teachers_settings (
+              id, teacher_name, subject_name, phone,
+              whatsapp_attendance_template, whatsapp_absence_template,
+              whatsapp_general_template, whatsapp_report_template, updated_at
+            ) VALUES (1, 'أستاذ قديم', 'فيزياء', '01000000000', 'a', 'b', 'c', 'd', '2026-01-01 08:00:00')`
+          );
+        }
+        seedSyntheticUserDataV2(srcDb);
+
+        if (startVersion >= 3) {
+          srcDb.run(
+            `INSERT INTO departments (id, name, created_at) VALUES (1, 'قسم الدعم', '2026-01-03 10:00:00')`
+          );
+          srcDb.run(
+            `INSERT INTO staff_employees (id, full_name, phone, created_at) VALUES (1, 'موظف موارد اختبار', '01222222222', '2026-01-03 10:00:00')`
+          );
+          srcDb.run(
+            `INSERT INTO department_memberships (id, employee_id, department_id, joined_at, created_at)
+             VALUES (1, 1, 1, '2026-01-03', '2026-01-03 10:00:00')`
+          );
+        }
+        if (startVersion >= 4) {
+          srcDb.run(
+            `INSERT INTO hr_holidays (id, title, start_date, end_date, scope, department_id, created_at)
+             VALUES (1, 'إجازة اختبار', '2026-01-25', '2026-01-25', 'all', NULL, '2026-01-04 10:00:00')`
+          );
+          srcDb.run(
+            `INSERT INTO hr_audit_logs (id, entity_type, entity_id, action_type, old_values_json, new_values_json, actor_user_id, created_at)
+             VALUES (1, 'holiday', 1, 'create', NULL, '{"title":"إجازة اختبار"}', 'tester', '2026-01-04 10:00:00')`
+          );
+        }
+        if (startVersion >= 5) {
+          srcDb.run(`UPDATE attendance_records SET late_minutes = 12 WHERE id = 1`);
+        }
+        if (startVersion >= 6) {
+          srcDb.run(
+            `INSERT INTO app_storage_preferences (id, setup_completed, storage_mode, backup_folder_label, backup_folder_uri, updated_at)
+             VALUES (1, 1, 'saf', 'AlEdaraV6', 'content://tree/v${startVersion}-keep', '2026-01-12 09:00:00')`
+          );
+        }
+        if (startVersion >= 7) {
+          srcDb.run(
+            `INSERT OR REPLACE INTO backup_schedule_settings (id, enabled, frequency, last_backup_status, updated_at)
+             VALUES (1, 1, 'weekly', 'success', '2026-01-12 09:00:00')`
+          );
+        }
+
+        snapshotBytes = srcDb.export();
+      } finally {
+        srcDb.close();
+      }
+
+      const upgraded = new SQL.Database(snapshotBytes);
+      try {
+        upgraded.exec('PRAGMA foreign_keys = ON;');
+        const { directExecutor, runInTx } = createDbHarness(upgraded);
+        const res = await applyStructuredMigrations(runInTx, directExecutor);
+        assert.equal(res.fromVersion, startVersion, `v${startVersion} fromVersion`);
+        assert.equal(res.toVersion, CURRENT_SCHEMA_VERSION, `v${startVersion} toVersion`);
+        assert.equal(res.mutated, true, `v${startVersion} mutated`);
+        const expectedApplied = Array.from(
+          { length: CURRENT_SCHEMA_VERSION - startVersion },
+          (_, i) => startVersion + 1 + i
+        );
+        assert.deepEqual(res.appliedVersions, expectedApplied, `v${startVersion} appliedVersions`);
+        assert.equal(upgraded.exec('PRAGMA user_version;')[0].values[0][0], CURRENT_SCHEMA_VERSION, `v${startVersion} user_version`);
+        assert.equal(upgraded.exec('PRAGMA integrity_check;')[0].values[0][0], 'ok', `v${startVersion} integrity_check`);
+        assert.equal(upgraded.exec('PRAGMA foreign_key_check;').length, 0, `v${startVersion} foreign_key_check`);
+
+        // Verify zero data loss & zero row duplication
+        assert.equal(upgraded.exec('SELECT COUNT(*) FROM teachers_settings;')[0].values[0][0], 1);
+        assert.equal(upgraded.exec("SELECT teacher_name FROM teachers_settings WHERE id = 1;")[0].values[0][0], 'أستاذ اختبار');
+        assert.equal(upgraded.exec('SELECT COUNT(*) FROM students;')[0].values[0][0], 1);
+        assert.equal(upgraded.exec('SELECT COUNT(*) FROM attendance_records;')[0].values[0][0], 1);
+        assert.equal(upgraded.exec('SELECT COUNT(*) FROM payments;')[0].values[0][0], 1);
+        assert.equal(upgraded.exec('SELECT COUNT(*) FROM exams;')[0].values[0][0], 1);
+        assert.equal(upgraded.exec('SELECT COUNT(*) FROM exam_grades;')[0].values[0][0], 1);
+        assert.equal(upgraded.exec('SELECT COUNT(*) FROM staff_team;')[0].values[0][0], 1);
+        assert.equal(upgraded.exec('SELECT COUNT(*) FROM backup_history;')[0].values[0][0], 1);
+        assert.equal(upgraded.exec('SELECT COUNT(*) FROM backup_schedule_settings;')[0].values[0][0], 1);
+
+        if (startVersion >= 3) {
+          assert.equal(upgraded.exec('SELECT COUNT(*) FROM departments;')[0].values[0][0], 1);
+          assert.equal(upgraded.exec('SELECT COUNT(*) FROM staff_employees;')[0].values[0][0], 1);
+          assert.equal(upgraded.exec('SELECT COUNT(*) FROM department_memberships;')[0].values[0][0], 1);
+        }
+        if (startVersion >= 4) {
+          assert.equal(upgraded.exec('SELECT COUNT(*) FROM hr_holidays;')[0].values[0][0], 1);
+          assert.equal(upgraded.exec('SELECT COUNT(*) FROM hr_audit_logs;')[0].values[0][0], 1);
+          // Verify immutable audit log BEFORE DELETE trigger survived upgrade
+          assert.throws(() => {
+            upgraded.run('DELETE FROM hr_audit_logs WHERE id = 1');
+          }, /immutable|لا يمكن|حذف|abort|delete/i);
+          assert.equal(upgraded.exec('SELECT COUNT(*) FROM hr_audit_logs;')[0].values[0][0], 1);
+        }
+        if (startVersion >= 5) {
+          assert.equal(upgraded.exec('SELECT late_minutes FROM attendance_records WHERE id = 1;')[0].values[0][0], 12);
+        }
+        if (startVersion >= 6) {
+          assert.equal(
+            upgraded.exec('SELECT backup_folder_uri FROM app_storage_preferences WHERE id = 1;')[0].values[0][0],
+            `content://tree/v${startVersion}-keep`
+          );
+        }
+        if (startVersion >= 7) {
+          assert.equal(upgraded.exec('SELECT frequency FROM backup_schedule_settings WHERE id = 1;')[0].values[0][0], 'weekly');
+          assert.equal(upgraded.exec('SELECT enabled FROM backup_schedule_settings WHERE id = 1;')[0].values[0][0], 1);
+        }
+
+        // Verify v5 late_minutes default (0) on new rows while keeping existing rows intact
+        upgraded.run(
+          `INSERT INTO attendance_records (id, student_id, group_id, center_id, lesson_date, status, created_at)
+           VALUES (2, 1, 1, 1, '2026-01-06', 'present', '2026-01-06 14:00:00')`
+        );
+        assert.equal(upgraded.exec('SELECT late_minutes FROM attendance_records WHERE id = 2;')[0].values[0][0], 0);
+
+        // Verify foreign key enforcement blocks orphan student payment
+        assert.throws(() => {
+          upgraded.run(
+            `INSERT INTO payments (invoice_number, student_id, group_id, center_id, payment_type, amount, payment_date, payment_time, associated_period, created_at)
+             VALUES ('INV-ORPHAN', 9999, 1, 1, 'monthly', 100.0, '2026-01-07', '10:00', '2026-01', '2026-01-07 10:00:00')`
+          );
+        }, /FOREIGN KEY/i);
+
+        // Export & reopen upgraded DB -> verify strictly idempotent no-op
+        const reopenedBytes = upgraded.export();
+        const reopened = new SQL.Database(reopenedBytes);
+        try {
+          const h2 = createDbHarness(reopened);
+          const res2 = await applyStructuredMigrations(h2.runInTx, h2.directExecutor);
+          assert.equal(res2.mutated, false);
+          assert.deepEqual(res2.appliedVersions, []);
+          assert.equal(reopened.exec('PRAGMA user_version;')[0].values[0][0], CURRENT_SCHEMA_VERSION);
+          assert.equal(reopened.exec('SELECT COUNT(*) FROM students;')[0].values[0][0], 1);
+          assert.equal(reopened.exec('SELECT COUNT(*) FROM attendance_records;')[0].values[0][0], 2);
+          assert.equal(reopened.exec('PRAGMA foreign_key_check;').length, 0);
+        } finally {
+          reopened.close();
+        }
+      } finally {
+        upgraded.close();
+      }
+    }
+  });
+
+  await check('PRAGMA user_version rolls back atomically when a migration transaction fails', async () => {
+    const db = new SQL.Database();
+    try {
+      await applyUpToVersion(db, 6);
+      const { runInTx } = createDbHarness(db);
+      await assert.rejects(() =>
+        runInTx(async (tx) => {
+          await tx.query('PRAGMA user_version = 99;');
+          await tx.run('INVALID SQL TO TRIGGER ROLLBACK');
+        })
+      );
+      assert.equal(db.exec('PRAGMA user_version;')[0].values[0][0], 6);
     } finally {
       db.close();
     }
