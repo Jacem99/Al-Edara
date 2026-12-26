@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <!--
+      Android 12+ (API 31+) complement to android:allowBackup="false" and
+      android:fullBackupContent="false". Blocks OS cloud backup and device-to-device
+      transfer of internal WAL SQLite files so partial OS copies cannot corrupt data.
+      Does NOT affect local SQLite, app-private pre-restore safety backups, SAF folder
+      backups (PeriodicBackupWorker / SafBackupHelper), or manual user export/restore.
+    -->
+    <cloud-backup>
+        <exclude domain="root" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="external" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="external" path="." />
+    </device-transfer>
+</data-extraction-rules>
